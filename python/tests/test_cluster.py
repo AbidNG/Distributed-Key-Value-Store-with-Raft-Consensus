@@ -550,3 +550,13 @@ async def test_cluster_no_blocking_io_stalls_under_load(tmp_path: Path) -> None:
         assert max_jitter < 0.10
     finally:
         await c.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_grpc_transport_empty_host_bind() -> None:
+    tr = GRPCTransport("node1", ":0", [])
+    await tr.start()
+    try:
+        assert tr.addr.startswith("127.0.0.1:")
+    finally:
+        await tr.stop()

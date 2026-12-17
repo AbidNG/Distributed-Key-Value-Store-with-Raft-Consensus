@@ -25,6 +25,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 6
+    stop_grace_period: 15s
     restart: unless-stopped
 
   node2:
@@ -53,6 +54,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 6
+    stop_grace_period: 15s
     restart: unless-stopped
 
   node3:
@@ -81,6 +83,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 6
+    stop_grace_period: 15s
     restart: unless-stopped
 
   prometheus:

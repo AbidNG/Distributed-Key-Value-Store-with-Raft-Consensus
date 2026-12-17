@@ -111,8 +111,9 @@ Lists all stored keys and values. Supports `?local=true` to inspect local state 
 | `GET` | `/cluster/leader` | Current leader ID, HTTP address, Raft gRPC address, and term (`503` if no leader) |
 | `GET` | `/cluster/nodes` | Detailed status and leader replication progress (`next_index`, `match_index`) for all nodes |
 | `GET` | `/cluster/node` | Local node state without querying peers |
-| `POST` | `/cluster/snapshot` | Triggers immediate state machine snapshot and Raft log compaction on the queried node |
+| `POST` | `/cluster/snapshot` | Triggers immediate state machine snapshot and log compaction on the queried node |
 | `GET` | `/health` | Lightweight liveness check (`200 OK`) |
+| `GET` | `/ready` | Readiness check (`200 OK` when node is active and cluster has an elected leader; `503` otherwise; implemented in Python server) |
 | `GET` | `/metrics` | Prometheus text exposition format metrics |
 | `GET` | `/dashboard` (or `/`) | Interactive real-time cluster monitoring dashboard & KV explorer |
 

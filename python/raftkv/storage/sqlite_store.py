@@ -93,7 +93,11 @@ class SQLiteStore:
             check_same_thread=True,
         )
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=OFF" if self.no_sync else "PRAGMA synchronous=FULL")
+        if self.no_sync:
+            conn.execute("PRAGMA synchronous=OFF")
+        else:
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA fullfsync=ON")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA temp_store=MEMORY")
 
@@ -157,7 +161,12 @@ class SQLiteStore:
         conn = self._require_conn()
         jm = conn.execute("PRAGMA journal_mode").fetchone()[0]
         sync_val = conn.execute("PRAGMA synchronous").fetchone()[0]
-        return {"journal_mode": str(jm).lower(), "synchronous": int(sync_val)}
+        fullfsync_val = conn.execute("PRAGMA fullfsync").fetchone()[0]
+        return {
+            "journal_mode": str(jm).lower(),
+            "synchronous": int(sync_val),
+            "fullfsync": int(fullfsync_val),
+        }
 
     # --- Raft Storage interface ---
 

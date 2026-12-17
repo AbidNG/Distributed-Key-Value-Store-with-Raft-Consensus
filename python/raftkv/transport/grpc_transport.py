@@ -206,14 +206,17 @@ class GRPCTransport:
         if self._server is not None:
             return
         self._stopped = False
+        listen_addr = self._listen_addr
+        if listen_addr.startswith(":"):
+            listen_addr = f"0.0.0.0{listen_addr}"
         server = aio.server()
         raft_pb2_grpc.add_RaftServiceServicer_to_server(_RaftServiceServicer(self), server)  # type: ignore[no-untyped-call]
-        bound_port = server.add_insecure_port(self._listen_addr)
+        bound_port = server.add_insecure_port(listen_addr)
         if bound_port == 0:
-            raise OSError(f"failed to bind gRPC port on {self._listen_addr}")
+            raise OSError(f"failed to bind gRPC port on {listen_addr}")
 
-        host = self._listen_addr.rsplit(":", 1)[0] if ":" in self._listen_addr else "127.0.0.1"
-        if not host:
+        host = listen_addr.rsplit(":", 1)[0] if ":" in listen_addr else "127.0.0.1"
+        if not host or host == "0.0.0.0":
             host = "127.0.0.1"
         self._bound_addr = f"{host}:{bound_port}"
         await server.start()

@@ -17,8 +17,9 @@ async def test_sqlite_store_wal_and_synchronous_full(tmp_path: Path) -> None:
     try:
         pragmas = await store.pragma_info()
         assert pragmas["journal_mode"] == "wal"
-        # SQLite PRAGMA synchronous=FULL reports 2.
+        # SQLite PRAGMA synchronous=FULL reports 2, and fullfsync=ON reports 1.
         assert pragmas["synchronous"] == 2
+        assert pragmas["fullfsync"] == 1
     finally:
         await store.close()
 
