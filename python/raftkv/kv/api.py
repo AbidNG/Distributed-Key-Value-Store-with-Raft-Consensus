@@ -48,6 +48,8 @@ from .models import (
 )
 from .state_machine import StateMachine
 
+_MAX_KV_LIST_LIMIT = 10_000
+
 
 class KVServer:
     """FastAPI HTTP REST server wired to Raft consensus, StateMachine, and SQLiteStore."""
@@ -428,6 +430,9 @@ class KVServer:
         if forwarded is not None:
             return forwarded
 
+        if sm_err := self._check_sm_healthy():
+            return sm_err
+
         try:
             parsed = json.loads(body.decode("utf-8"))
             req = PutRequest.model_validate(parsed)
@@ -466,6 +471,9 @@ class KVServer:
             if forwarded is not None:
                 return forwarded
 
+            if sm_err := self._check_sm_healthy():
+                return sm_err
+
             t0 = time.perf_counter()
             try:
                 read_idx = await self._rf.read_index(timeout=3.0)
@@ -497,6 +505,9 @@ class KVServer:
         if forwarded is not None:
             return forwarded
 
+        if sm_err := self._check_sm_healthy():
+            return sm_err
+
         payload = json.dumps({"key": key}, separators=(",", ":")).encode("utf-8")
         t0 = time.perf_counter()
         try:
@@ -520,10 +531,36 @@ class KVServer:
         )
 
     async def _handle_list_kv(self, request: Request) -> Response:
+        limit_raw = request.query_params.get("limit")
+        offset_raw = request.query_params.get("offset")
+        paginated = offset_raw is not None or limit_raw is not None
+        offset = 0
+        limit = _MAX_KV_LIST_LIMIT
+        if paginated:
+            try:
+                if offset_raw is not None:
+                    offset = int(offset_raw)
+                if limit_raw is not None:
+                    limit = int(limit_raw)
+            except ValueError:
+                self.metrics.inc_failed()
+                return self._error_json(400, "limit and offset must be integers")
+            if offset < 0:
+                self.metrics.inc_failed()
+                return self._error_json(400, "offset must be non-negative")
+            if limit < 0 or limit > _MAX_KV_LIST_LIMIT:
+                self.metrics.inc_failed()
+                return self._error_json(
+                    400, f"limit must be between 0 and {_MAX_KV_LIST_LIMIT}"
+                )
+
         if request.query_params.get("local") != "true":
             forwarded = await self._maybe_forward_to_leader(request, None)
             if forwarded is not None:
                 return forwarded
+
+            if sm_err := self._check_sm_healthy():
+                return sm_err
 
             t0 = time.perf_counter()
             try:
@@ -536,18 +573,12 @@ class KVServer:
         else:
             read_dur = None
 
-        items = await self._store.list_kv()
-        keys = sorted(items.keys())
-        limit_raw = request.query_params.get("limit")
-        offset_raw = request.query_params.get("offset")
-        if offset_raw is not None or limit_raw is not None:
-            try:
-                offset = max(0, int(offset_raw)) if offset_raw is not None else 0
-                limit = max(0, int(limit_raw)) if limit_raw is not None else len(keys)
-            except ValueError:
-                return self._error_json(400, "limit and offset must be integers")
-            keys = keys[offset : offset + limit]
-            items = {k: items[k] for k in keys}
+        if paginated:
+            items = await self._store.list_kv_page(limit=limit, offset=offset)
+            keys = list(items.keys())
+        else:
+            items = await self._store.list_kv()
+            keys = sorted(items.keys())
         self.metrics.inc_read(read_dur)
         return JSONResponse(
             status_code=200,
@@ -686,6 +717,12 @@ class KVServer:
         results: list[NodeInfo] = list(await asyncio.gather(local_task, *peer_tasks))
         results.sort(key=lambda n: n.id)
         return results
+
+    def _check_sm_healthy(self) -> JSONResponse | None:
+        if (sm_err := self._sm.failure_reason) is not None:
+            self.metrics.inc_failed()
+            return self._error_json(503, sm_err)
+        return None
 
     async def _raft_error_response(self, exc: Exception) -> JSONResponse:
         if isinstance(exc, (NotLeaderError, LeadershipLostError)):

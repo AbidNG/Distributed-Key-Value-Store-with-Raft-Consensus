@@ -829,3 +829,76 @@ async def test_cluster_asymmetric_network_partition(tmp_path: Path) -> None:
         await c.wait_key_on_all("asym", "v2", timeout=5.0)
     finally:
         await c.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_leader_writes_rejected_before_propose_after_permanent_sm_failure(
+    tmp_path: Path,
+) -> None:
+    c = E2ECluster(tmp_path, retry_backoffs=(0.01,))
+    await c.start_all()
+    try:
+        leader = await c.wait_leader()
+        l_node = c.nodes[leader]
+        assert (await c.put_kv(leader, "seed", "1"))[0] == 200
+
+        orig_set = l_node.store.apply_kv_set
+
+        async def broken_set(index: int, key: str, value: str) -> None:
+            if key == "boom":
+                raise sqlite3.DatabaseError("simulated corruption on leader")
+            await orig_set(index, key, value)
+
+        l_node.store.apply_kv_set = broken_set  # type: ignore[method-assign]
+
+        # First failing write trips permanent fail-stop and returns 503.
+        code1, body1 = await c.put_kv(leader, "boom", "v")
+        assert code1 == 503
+        assert "permanent state machine apply failure" in str(body1["error"])
+        assert l_node.sm.failure_reason is not None
+
+        log_idx_after_failure = (await l_node.rf.status()).last_log_index
+
+        # Subsequent write, delete, and linearizable read on failed leader MUST be rejected
+        # BEFORE proposing to Raft, leaving last_log_index unchanged.
+        code2, body2 = await c.put_kv(leader, "after_boom", "should_not_propose")
+        assert code2 == 503
+        assert "permanent state machine apply failure" in str(body2["error"])
+
+        code_del, _ = await c.delete_kv(leader, "seed")
+        assert code_del == 503
+
+        code_get, _ = await c.get_kv(leader, "seed")
+        assert code_get == 503
+
+        assert (await l_node.rf.status()).last_log_index == log_idx_after_failure
+    finally:
+        await c.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_kv_list_sqlite_pagination_and_bounds_validation(tmp_path: Path) -> None:
+    c = E2ECluster(tmp_path)
+    await c.start_all()
+    try:
+        leader = await c.wait_leader()
+        follower = next(nid for nid in c.ids if nid != leader)
+        for k in ["k4", "k2", "k5", "k1", "k3"]:
+            assert (await c.put_kv(leader, k, f"val-{k}"))[0] == 200
+
+        # Valid SQLite LIMIT/OFFSET pagination (also via follower forwarding).
+        resp = await c.client.get(
+            f"http://{c.configs[follower].http_addr}/kv?limit=2&offset=1"
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["keys"] == ["k2", "k3"]
+        assert body["items"] == {"k2": "val-k2", "k3": "val-k3"}
+        assert body["count"] == 2
+
+        # Invalid bounds must return HTTP 400.
+        for bad_qs in ("limit=-1", "offset=-1", "limit=10001", "limit=abc", "offset=xyz"):
+            bad = await c.client.get(f"http://{c.configs[leader].http_addr}/kv?{bad_qs}")
+            assert bad.status_code == 400, f"expected 400 for ?{bad_qs}, got {bad.status_code}"
+    finally:
+        await c.shutdown_all()

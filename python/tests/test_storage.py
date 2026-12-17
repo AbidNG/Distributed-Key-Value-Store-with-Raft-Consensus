@@ -158,3 +158,25 @@ async def test_sqlite_store_proto_imports_and_rollback(tmp_path: Path) -> None:
         assert await store.last_applied_kv() == 1
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_store_list_kv_page(tmp_path: Path) -> None:
+    store = await SQLiteStore.open(tmp_path / "page.db", no_sync=True)
+    try:
+        for idx, k in enumerate(["d", "b", "e", "a", "c"], start=1):
+            await store.apply_kv_set(idx, k, f"val-{k}")
+
+        page1 = await store.list_kv_page(limit=2, offset=1)
+        assert list(page1.keys()) == ["b", "c"]
+        assert page1 == {"b": "val-b", "c": "val-c"}
+
+        empty_page = await store.list_kv_page(limit=2, offset=10)
+        assert empty_page == {}
+
+        with pytest.raises(ValueError):
+            await store.list_kv_page(limit=-1, offset=0)
+        with pytest.raises(ValueError):
+            await store.list_kv_page(limit=1, offset=-1)
+    finally:
+        await store.close()

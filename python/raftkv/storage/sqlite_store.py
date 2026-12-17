@@ -419,6 +419,21 @@ class SQLiteStore:
             rows = conn.execute("SELECT k, v FROM kv ORDER BY k ASC").fetchall()
             return {str(r[0]): str(r[1]) for r in rows}
 
+    async def list_kv_page(self, *, limit: int, offset: int = 0) -> dict[str, str]:
+        if limit < 0:
+            raise ValueError("limit must be non-negative")
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+        return await self._run(self._list_kv_page_sync, limit, offset)
+
+    def _list_kv_page_sync(self, limit: int, offset: int) -> dict[str, str]:
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                "SELECT k, v FROM kv ORDER BY k ASC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+            return {str(r[0]): str(r[1]) for r in rows}
+
     async def key_count(self) -> int:
         return await self._run(self._key_count_sync)
 

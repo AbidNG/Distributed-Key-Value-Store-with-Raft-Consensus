@@ -7,7 +7,7 @@ This repository contains **two complete, independent implementations** sharing t
 | Implementation | Location / Branch | Stack | Storage Engine | Status |
 |---|---|---|---|---|
 | **Go (Reference)** | Root Go packages (`main`, `dev`, tag `v1.0.0`) | Go 1.26+, `net/http`, `grpc-go` | BoltDB (`bbolt`) | Released (`v1.0.0`) |
-| **Python (Native Migration)** | [`python/`](python) (`python-migration` branch) | Python 3.12+, FastAPI, `asyncio`, `grpc.aio`, Pydantic v2 | SQLite (`WAL`, `synchronous=FULL`, `fullfsync=ON`) | Hardened (`40/40` tests) |
+| **Python (Native Migration)** | [`python/`](python) (`python-migration` branch) | Python 3.12+, FastAPI, `asyncio`, `grpc.aio`, Pydantic v2 | SQLite (`WAL`, `synchronous=FULL`, `fullfsync=ON`) | Hardened (`43/43` tests) |
 
 The Python implementation is completely standalone and does **not** invoke or depend on any Go binaries.
 
@@ -148,7 +148,7 @@ curl http://127.0.0.1:8081/metrics
 - **Configuration Options (Phase 5 Hardening)**:
   - `MAX_GRPC_MSG_BYTES` / `--max-grpc-msg-bytes`: Configurable gRPC max send/receive frame size applied symmetrically to channels and server (default `67108864` / `64 MiB`; snapshots exceeding `max - 64 KiB` are explicitly rejected).
   - `CORS_ORIGINS` / `--cors-origins`: Comma-separated HTTP CORS allow-list (disabled by default; wildcard CORS is not enabled).
-  - `GET /kv?limit=<n>&offset=<k>`: Optional bounded pagination over committed keys.
+  - `GET /kv?limit=<n>&offset=<k>`: SQL-backed `LIMIT`/`OFFSET` pagination over sorted keys (`0 <= limit <= 10000`, `offset >= 0`; returns `400` on invalid bounds).
 - **Security Notice**: HTTP REST and inter-node gRPC run unauthenticated over plaintext for local/isolated lab environments. Do **not** expose cluster HTTP or gRPC ports directly to untrusted networks without TLS/mTLS and authentication.
 
 ---
@@ -192,7 +192,7 @@ curl -sf http://localhost:8081/cluster/status
 docker compose -f docker-compose.python.yml down -v
 ```
 
-**Observed Docker Validation**: Re-validated Phase 5 build of [Dockerfile.python](Dockerfile.python) + [docker-compose.python.yml](docker-compose.python.yml) live on Docker Desktop `29.10.2` / Docker Compose `v5.8.1` (isolated project `raftkv-py-val`, ports `8181..8183`): all 3 containers passed `/ready`, verified default-off CORS, elected `node1` (`term 1`), forwarded follower writes, failed over to `node2` (`term 2`) on `docker kill raftkv-py-node1`, committed writes during outage, converged `node1` after `docker start raftkv-py-node1`, and preserved committed KV state across a full-cluster `stop` + `start`.
+**Observed Docker Validation**: Re-validated Phase 5 final build of [Dockerfile.python](Dockerfile.python) + [docker-compose.python.yml](docker-compose.python.yml) live on Docker Desktop `29.10.2` / Docker Compose `v5.8.1` (isolated project `raftkv-py-val`, ports `8181..8183`): all 3 containers passed `/ready`, elected `node3` (`term 1`), forwarded writes and SQLite-paginated queries (`?limit=1&offset=1`, `?limit=-1 -> 400`), converged local reads across all 3 nodes, failed over to `node1` (`term 2`) on `docker kill raftkv-py-node3`, committed writes during outage, converged `node3` after `docker start raftkv-py-node3`, and preserved committed KV state across a full-cluster `stop` + `start`.
 
 ---
 
@@ -205,7 +205,7 @@ cd python
 ./.venv/bin/mypy raftkv tests
 ```
 
-- **`pytest -v`**: **40/40 passed** (`test_storage.py`: 5, `test_raft.py`: 20, `test_cluster.py`: 15) covering Raft elections, vote rejections, log fast rollback, Figure 2 Rule 5 safety, §5.4.2 current-term commits, §6.4 `ReadIndex` partition rejection, delayed/dropped RPC chaos, storage I/O failures, transient apply retries & permanent fail-stop `/ready=503` guarantees, per-peer replication/snapshot serialization, propose cancellation durability, >4 MiB gRPC snapshot transfer & oversized rejection, CORS/dashboard XSS hardening, asymmetric partitions, async task/channel leak checks, interrupted snapshot recovery, concurrent leader failovers, and non-blocking event-loop verification.
+- **`pytest -v`**: **43/43 passed** (`test_storage.py`: 6, `test_raft.py`: 20, `test_cluster.py`: 17) covering Raft elections, vote rejections, log fast rollback, Figure 2 Rule 5 safety, §5.4.2 current-term commits, §6.4 `ReadIndex` partition rejection, delayed/dropped RPC chaos, storage I/O failures, transient apply retries & permanent fail-stop `/ready=503` + leader write rejection before `propose()`, SQLite `LIMIT`/`OFFSET` pagination & bounds checks, deterministic per-peer replication/snapshot serialization, propose cancellation durability, >4 MiB gRPC snapshot transfer & oversized rejection, CORS/dashboard XSS hardening, asymmetric partitions, async task/channel leak checks, interrupted snapshot recovery, concurrent leader failovers, and non-blocking event-loop verification.
 - **`ruff check .`**: Passed (`0` errors).
 - **`mypy raftkv tests` (strict mode)**: Passed (`Success: no issues found in 24 source files`).
 

@@ -1009,12 +1009,14 @@ async def test_per_peer_replication_serialized_including_snapshot() -> None:
         peers = [
             PeerConfig(p, p, p) for p in ("node1", "node2", "node3") if p != nid
         ]
+        # Deterministically elect node1 first so SerialCheckTransport is always exercised.
+        emin, emax = (0.04, 0.06) if nid == "node1" else (0.30, 0.50)
         rf = await Raft.create(
             Config(
                 self=PeerConfig(nid, nid, nid),
                 peers=peers,
-                election_timeout_min=0.08,
-                election_timeout_max=0.14,
+                election_timeout_min=emin,
+                election_timeout_max=emax,
                 heartbeat_interval=0.02,
                 rpc_timeout=0.10,
                 seed=200 + i,
@@ -1028,49 +1030,44 @@ async def test_per_peer_replication_serialized_including_snapshot() -> None:
         rf.start()
 
     try:
-        # Wait for leader; if not node1, step down until node1 wins or just check whichever wins.
         deadline = time.monotonic() + 2.0
-        leader_id = ""
         while time.monotonic() < deadline:
-            for nid, rf in nodes.items():
-                ok, _, _ = await rf.is_leader()
-                if ok:
-                    leader_id = nid
-                    break
-            if leader_id:
+            ok, _, _ = await nodes["node1"].is_leader()
+            if ok:
                 break
             await asyncio.sleep(0.01)
-        assert leader_id != ""
+        assert (await nodes["node1"].is_leader())[0] is True
 
-        # If node1 is not leader, make node1 win by disconnecting peers briefly? Easier: wrap all nodes!
-        # Let's specifically verify node1 with SerialCheckTransport by forcing node1 term higher if needed.
-        if leader_id != "node1":
-            await nodes[leader_id].stop()
-            net.register(leader_id, None)
-            await asyncio.sleep(0.25)
+        # Fire 15 concurrent proposals, then isolate node2, snapshot, and replay via InstallSnapshot.
+        await asyncio.gather(
+            *[
+                nodes["node1"].propose(CommandType.SET, f"k{i}".encode(), timeout=2.0)
+                for i in range(15)
+            ]
+        )
 
-        # Fire 20 concurrent proposals + triggers; per-peer max in-flight must NEVER exceed 1.
-        for nid in ("node2", "node3"):
-            in_flight[nid] = 0
-            max_in_flight[nid] = 0
+        net.set_disconnected("node2", True)
+        snap_results = await asyncio.gather(
+            *[
+                nodes["node1"].propose(CommandType.SET, f"snap-{i}".encode(), timeout=2.0)
+                for i in range(5)
+            ]
+        )
+        snap_idx = max(idx for idx, _ in snap_results)
+        await nodes["node1"].snapshot(snap_idx, b"serialized-snapshot-payload")
+        # Wait past one 15ms simulated flight window so any pre-snapshot AppendEntries
+        # fails while node2 is disconnected, forcing InstallSnapshot on reconnect.
+        await asyncio.sleep(0.04)
 
-        leader_rf = None
-        for rf in nodes.values():
-            ok, _, _ = await rf.is_leader()
-            if ok:
-                leader_rf = rf
-                break
-        if leader_rf is not None:
-            await asyncio.gather(
-                *[
-                    leader_rf.propose(CommandType.SET, f"k{i}".encode(), timeout=2.0)
-                    for i in range(15)
-                ],
-                return_exceptions=True,
-            )
-            if leader_rf is nodes["node1"]:
-                assert max_in_flight["node2"] <= 1
-                assert max_in_flight["node3"] <= 1
+        net.set_disconnected("node2", False)
+        for _ in range(5):
+            await nodes["node1"].broadcast_append_entries()
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.20)
+
+        assert max_in_flight["node2"] == 1
+        assert max_in_flight["node3"] == 1
+        assert (await nodes["node2"].status()).snapshot_index == snap_idx
     finally:
         for rf in nodes.values():
             await rf.stop()
