@@ -1,5 +1,11 @@
 bin/
 data/
 *.db
+*.db-wal
+*.db-shm
 *.log
 .DS_Store
+python/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
