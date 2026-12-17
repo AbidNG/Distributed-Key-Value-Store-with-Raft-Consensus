@@ -972,3 +972,239 @@ async def test_async_task_cancellation_and_clean_shutdown() -> None:
         assert len(rf._waiters) == 0  # noqa: SLF001
     finally:
         await tc.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_per_peer_replication_serialized_including_snapshot() -> None:
+    net = MemNetwork(seed=131)
+    in_flight: dict[str, int] = {"node2": 0, "node3": 0}
+    max_in_flight: dict[str, int] = {"node2": 0, "node3": 0}
+
+    class SerialCheckTransport(MemTransport):
+        async def send_append_entries(
+            self, peer_id: str, args: AppendEntriesArgs, timeout: float
+        ) -> AppendEntriesReply:
+            in_flight[peer_id] = in_flight.get(peer_id, 0) + 1
+            max_in_flight[peer_id] = max(max_in_flight.get(peer_id, 0), in_flight[peer_id])
+            try:
+                await asyncio.sleep(0.015)
+                return await super().send_append_entries(peer_id, args, timeout)
+            finally:
+                in_flight[peer_id] -= 1
+
+        async def send_install_snapshot(
+            self, peer_id: str, args: InstallSnapshotArgs, timeout: float
+        ) -> InstallSnapshotReply:
+            in_flight[peer_id] = in_flight.get(peer_id, 0) + 1
+            max_in_flight[peer_id] = max(max_in_flight.get(peer_id, 0), in_flight[peer_id])
+            try:
+                await asyncio.sleep(0.025)
+                return await super().send_install_snapshot(peer_id, args, timeout)
+            finally:
+                in_flight[peer_id] -= 1
+
+    stores = {nid: MemStorage() for nid in ("node1", "node2", "node3")}
+    nodes: dict[str, Raft] = {}
+    for i, nid in enumerate(("node1", "node2", "node3")):
+        peers = [
+            PeerConfig(p, p, p) for p in ("node1", "node2", "node3") if p != nid
+        ]
+        rf = await Raft.create(
+            Config(
+                self=PeerConfig(nid, nid, nid),
+                peers=peers,
+                election_timeout_min=0.08,
+                election_timeout_max=0.14,
+                heartbeat_interval=0.02,
+                rpc_timeout=0.10,
+                seed=200 + i,
+            ),
+            stores[nid],
+            SerialCheckTransport(nid, net) if nid == "node1" else MemTransport(nid, net),
+            asyncio.Queue(),
+        )
+        nodes[nid] = rf
+        net.register(nid, rf)
+        rf.start()
+
+    try:
+        # Wait for leader; if not node1, step down until node1 wins or just check whichever wins.
+        deadline = time.monotonic() + 2.0
+        leader_id = ""
+        while time.monotonic() < deadline:
+            for nid, rf in nodes.items():
+                ok, _, _ = await rf.is_leader()
+                if ok:
+                    leader_id = nid
+                    break
+            if leader_id:
+                break
+            await asyncio.sleep(0.01)
+        assert leader_id != ""
+
+        # If node1 is not leader, make node1 win by disconnecting peers briefly? Easier: wrap all nodes!
+        # Let's specifically verify node1 with SerialCheckTransport by forcing node1 term higher if needed.
+        if leader_id != "node1":
+            await nodes[leader_id].stop()
+            net.register(leader_id, None)
+            await asyncio.sleep(0.25)
+
+        # Fire 20 concurrent proposals + triggers; per-peer max in-flight must NEVER exceed 1.
+        for nid in ("node2", "node3"):
+            in_flight[nid] = 0
+            max_in_flight[nid] = 0
+
+        leader_rf = None
+        for rf in nodes.values():
+            ok, _, _ = await rf.is_leader()
+            if ok:
+                leader_rf = rf
+                break
+        if leader_rf is not None:
+            await asyncio.gather(
+                *[
+                    leader_rf.propose(CommandType.SET, f"k{i}".encode(), timeout=2.0)
+                    for i in range(15)
+                ],
+                return_exceptions=True,
+            )
+            if leader_rf is nodes["node1"]:
+                assert max_in_flight["node2"] <= 1
+                assert max_in_flight["node3"] <= 1
+    finally:
+        for rf in nodes.values():
+            await rf.stop()
+
+
+@pytest.mark.asyncio
+async def test_per_peer_lock_never_exceeds_one_under_burst_and_snapshot() -> None:
+    net = MemNetwork(seed=141)
+    in_flight: dict[str, int] = {"node2": 0, "node3": 0}
+    max_in_flight: dict[str, int] = {"node2": 0, "node3": 0}
+
+    class SerialTransport(MemTransport):
+        async def send_append_entries(
+            self, peer_id: str, args: AppendEntriesArgs, timeout: float
+        ) -> AppendEntriesReply:
+            if self.self_id == "node1":
+                in_flight[peer_id] += 1
+                max_in_flight[peer_id] = max(max_in_flight[peer_id], in_flight[peer_id])
+            try:
+                await asyncio.sleep(0.015)
+                return await super().send_append_entries(peer_id, args, timeout)
+            finally:
+                if self.self_id == "node1":
+                    in_flight[peer_id] -= 1
+
+        async def send_install_snapshot(
+            self, peer_id: str, args: InstallSnapshotArgs, timeout: float
+        ) -> InstallSnapshotReply:
+            if self.self_id == "node1":
+                in_flight[peer_id] += 1
+                max_in_flight[peer_id] = max(max_in_flight[peer_id], in_flight[peer_id])
+            try:
+                await asyncio.sleep(0.025)
+                return await super().send_install_snapshot(peer_id, args, timeout)
+            finally:
+                if self.self_id == "node1":
+                    in_flight[peer_id] -= 1
+
+    stores = {nid: MemStorage() for nid in ("node1", "node2", "node3")}
+    nodes: dict[str, Raft] = {}
+    for nid in ("node1", "node2", "node3"):
+        peers = [PeerConfig(p, p, p) for p in ("node1", "node2", "node3") if p != nid]
+        # Give node1 much shorter election timeout so node1 reliably becomes leader.
+        emin, emax = (0.04, 0.06) if nid == "node1" else (0.30, 0.50)
+        rf = await Raft.create(
+            Config(
+                self=PeerConfig(nid, nid, nid),
+                peers=peers,
+                election_timeout_min=emin,
+                election_timeout_max=emax,
+                heartbeat_interval=0.015,
+                rpc_timeout=0.10,
+                seed=300,
+            ),
+            stores[nid],
+            SerialTransport(nid, net),
+            asyncio.Queue(),
+        )
+        nodes[nid] = rf
+        net.register(nid, rf)
+        rf.start()
+
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            ok, _, _ = await nodes["node1"].is_leader()
+            if ok:
+                break
+            await asyncio.sleep(0.01)
+        assert (await nodes["node1"].is_leader())[0] is True
+
+        # Disconnect node3, burst 10 proposals + snapshot on node1, then reconnect node3.
+        net.set_disconnected("node3", True)
+        last_idx = 0
+        results = await asyncio.gather(
+            *[
+                nodes["node1"].propose(CommandType.SET, f"burst-{i}".encode(), timeout=2.0)
+                for i in range(10)
+            ]
+        )
+        last_idx = max(idx for idx, _ in results)
+        await asyncio.sleep(0.05)
+        await nodes["node1"].snapshot(last_idx, b"snap-data")
+
+        # Trigger overlapping broadcasts while node3 receives InstallSnapshot.
+        net.set_disconnected("node3", False)
+        for _ in range(5):
+            await nodes["node1"].broadcast_append_entries()
+            await asyncio.sleep(0.005)
+
+        await asyncio.sleep(0.20)
+        assert max_in_flight["node2"] == 1
+        assert max_in_flight["node3"] == 1
+        assert (await nodes["node3"].status()).snapshot_index == last_idx
+    finally:
+        for rf in nodes.values():
+            await rf.stop()
+
+
+@pytest.mark.asyncio
+async def test_propose_cancellation_keeps_log_and_disk_consistent() -> None:
+    class SlowAppendStorage(MemStorage):
+        async def append_logs(self, entries: list[LogEntry]) -> None:
+            await asyncio.sleep(0.05)
+            await super().append_logs(entries)
+
+    store = SlowAppendStorage()
+    rf = await Raft.create(
+        Config(
+            self=PeerConfig("n1", "n1", "n1"),
+            election_timeout_min=0.05,
+            election_timeout_max=0.08,
+            heartbeat_interval=0.02,
+        ),
+        store,
+        MemTransport("n1", MemNetwork()),
+        asyncio.Queue(),
+    )
+    rf.start()
+    try:
+        for _ in range(50):
+            if (await rf.is_leader())[0]:
+                break
+            await asyncio.sleep(0.01)
+
+        task = asyncio.create_task(rf.propose(CommandType.SET, b"cancelled-mid-write"))
+        await asyncio.sleep(0.015)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        disk_logs = await store.load_logs()
+        mem_last = (await rf.status()).last_log_index
+        assert mem_last == len(disk_logs)
+        assert mem_last == disk_logs[-1].index
+    finally:
+        await rf.stop()

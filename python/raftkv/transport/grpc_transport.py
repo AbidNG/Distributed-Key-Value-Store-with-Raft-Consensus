@@ -146,6 +146,10 @@ class _RaftServiceServicer(raft_pb2_grpc.RaftServiceServicer):
         return raft_pb2.InstallSnapshotResponse(term=reply.term)
 
 
+DEFAULT_MAX_GRPC_MSG_BYTES = 64 * 1024 * 1024
+_SNAPSHOT_HEADER_RESERVE_BYTES = 64 * 1024
+
+
 class GRPCTransport:
     """Asyncio gRPC transport with pooled client channels and graceful shutdown."""
 
@@ -155,11 +159,18 @@ class GRPCTransport:
         listen_addr: str,
         peers: list[PeerConfig],
         *,
+        max_message_bytes: int = DEFAULT_MAX_GRPC_MSG_BYTES,
         logger: logging.Logger | None = None,
     ) -> None:
+        if max_message_bytes <= _SNAPSHOT_HEADER_RESERVE_BYTES:
+            raise ValueError(
+                f"max_message_bytes must exceed {_SNAPSHOT_HEADER_RESERVE_BYTES}, got {max_message_bytes}"
+            )
         self._self_id = self_id
         self._listen_addr = listen_addr
         self._peers: dict[str, str] = {p.id: p.raft_addr for p in peers}
+        self._max_message_bytes = max_message_bytes
+        self._max_snapshot_payload_bytes = max_message_bytes - _SNAPSHOT_HEADER_RESERVE_BYTES
         self._logger = logger or logging.getLogger("raftkv.transport")
 
         self._handler: RPCHandler | None = None
@@ -209,7 +220,11 @@ class GRPCTransport:
         listen_addr = self._listen_addr
         if listen_addr.startswith(":"):
             listen_addr = f"0.0.0.0{listen_addr}"
-        server = aio.server()
+        options = [
+            ("grpc.max_send_message_length", self._max_message_bytes),
+            ("grpc.max_receive_message_length", self._max_message_bytes),
+        ]
+        server = aio.server(options=options)
         raft_pb2_grpc.add_RaftServiceServicer_to_server(_RaftServiceServicer(self), server)  # type: ignore[no-untyped-call]
         bound_port = server.add_insecure_port(listen_addr)
         if bound_port == 0:
@@ -277,7 +292,13 @@ class GRPCTransport:
             stub = self._stubs.get(peer_id)
             if stub is not None:
                 return stub
-            channel = aio.insecure_channel(addr)
+            channel = aio.insecure_channel(
+                addr,
+                options=[
+                    ("grpc.max_send_message_length", self._max_message_bytes),
+                    ("grpc.max_receive_message_length", self._max_message_bytes),
+                ],
+            )
             stub = raft_pb2_grpc.RaftServiceStub(channel)  # type: ignore[no-untyped-call]
             self._channels[peer_id] = channel
             self._stubs[peer_id] = stub
@@ -346,6 +367,11 @@ class GRPCTransport:
     ) -> InstallSnapshotReply:
         self.rpc_requests["InstallSnapshot"] += 1
         try:
+            if len(args.data) > self._max_snapshot_payload_bytes:
+                raise ValueError(
+                    f"snapshot payload {len(args.data)} bytes exceeds gRPC limit "
+                    f"{self._max_snapshot_payload_bytes} bytes"
+                )
             await self._maybe_inject_fault(peer_id)
             stub = await self._get_stub(peer_id)
             resp = await stub.InstallSnapshot(

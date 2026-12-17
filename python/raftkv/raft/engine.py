@@ -112,6 +112,12 @@ class Raft:
 
         self._loop_tasks: list[asyncio.Task[None]] = []
         self._rpc_tasks: set[asyncio.Task[Any]] = set()
+        self._peer_rep_locks: dict[str, asyncio.Lock] = {
+            p.id: asyncio.Lock() for p in self._cfg.peers
+        }
+        self._peer_rep_pending: dict[str, bool] = {
+            p.id: False for p in self._cfg.peers
+        }
 
         # Observability counters (monotonically increasing).
         self.elections_started: int = 0
@@ -237,7 +243,16 @@ class Raft:
                 type=cmd_type,
                 data=bytes(data),
             )
-            await self._store.append_logs([entry])
+            write_task = asyncio.create_task(self._store.append_logs([entry]))
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                try:
+                    await write_task
+                    self._log.append(entry)
+                except Exception:
+                    pass
+                raise
             self._log.append(entry)
 
             fut: asyncio.Future[None] = loop.create_future()
@@ -377,6 +392,7 @@ class Raft:
                     t.cancel()
 
     async def _wait_for_current_term_commit(self, saved_term: int, deadline: float) -> None:
+        triggered = False
         while True:
             async with self._lock:
                 if self._stopped:
@@ -389,12 +405,19 @@ class Raft:
                     and self._last_applied >= self._commit_index
                 ):
                     return
+                if not triggered:
+                    self._trigger_replication()
+                    triggered = True
             if self._clock_now() >= deadline:
                 raise RaftTimeoutError("timed out waiting for current-term commit")
             await asyncio.sleep(0.01)
 
     async def snapshot(self, index: int, data: bytes) -> None:
         """Compact the Raft log up through ``index`` with the serialized state machine snapshot."""
+        if self._cfg.max_snapshot_bytes > 0 and len(data) > self._cfg.max_snapshot_bytes:
+            raise ValueError(
+                f"snapshot size {len(data)} bytes exceeds max_snapshot_bytes {self._cfg.max_snapshot_bytes}"
+            )
         async with self._lock:
             if (
                 index <= self._snapshot_index
@@ -796,7 +819,9 @@ class Raft:
             return
 
     async def broadcast_append_entries(self) -> None:
-        """Send AppendEntries/InstallSnapshot to all peers if currently leader."""
+        """Send AppendEntries/InstallSnapshot to all peers if currently leader,
+        serializing in-flight replication per peer and coalescing pending triggers.
+        """
         async with self._lock:
             if self._stopped or self._state != Role.LEADER:
                 return
@@ -804,7 +829,27 @@ class Raft:
             peers = list(self._cfg.peers)
 
         for p in peers:
-            self._spawn(self._replicate_to_peer(p.id, saved_term))
+            lock = self._peer_rep_locks[p.id]
+            if lock.locked():
+                self._peer_rep_pending[p.id] = True
+                continue
+            self._spawn(self._replicate_to_peer_serialized(p.id, saved_term))
+
+    async def _replicate_to_peer_serialized(self, peer_id: str, saved_term: int) -> None:
+        lock = self._peer_rep_locks[peer_id]
+        async with lock:
+            while not self._stopped:
+                self._peer_rep_pending[peer_id] = False
+                async with self._lock:
+                    if (
+                        self._stopped
+                        or self._state != Role.LEADER
+                        or self._current_term != saved_term
+                    ):
+                        return
+                await self._replicate_to_peer(peer_id, saved_term)
+                if not self._peer_rep_pending.get(peer_id, False):
+                    return
 
     async def _replicate_to_peer(self, peer_id: str, saved_term: int) -> None:
         async with self._lock:

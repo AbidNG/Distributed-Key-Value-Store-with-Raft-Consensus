@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
+import sqlite3
+from collections.abc import Awaitable, Callable
 
 from raftkv.raft.engine import Raft
 from raftkv.raft.types import (
@@ -12,13 +15,35 @@ from raftkv.raft.types import (
     RaftTimeoutError,
     ShutdownError,
     Snapshot,
+    StateMachineApplyError,
 )
 from raftkv.storage.sqlite_store import SQLiteStore
+
+_TRANSIENT_ERRNOS = frozenset(
+    {errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY, errno.EINTR}
+)
+_TRANSIENT_SQLITE_FRAGMENTS = ("locked", "busy", "temporarily unavailable")
+
+
+def is_transient_storage_error(exc: Exception) -> bool:
+    """Return True only for errors likely to succeed on short retry."""
+    if isinstance(exc, (TimeoutError, BlockingIOError)):
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        return any(frag in msg for frag in _TRANSIENT_SQLITE_FRAGMENTS)
+    if isinstance(exc, OSError) and exc.errno in _TRANSIENT_ERRNOS:
+        return True
+    return False
 
 
 class StateMachine:
     """Consumes committed Raft ApplyMsg events and applies them deterministically
     in monotonic log-index order to SQLiteStore.
+
+    Transient storage errors are retried with bounded backoff; permanent errors
+    halt further state-machine application, mark the node unready, and fail all
+    pending waiters so no committed entry is silently skipped.
     """
 
     def __init__(
@@ -28,6 +53,7 @@ class StateMachine:
         apply_ch: asyncio.Queue[ApplyMsg],
         *,
         snapshot_threshold: int = 500,
+        retry_backoffs: tuple[float, ...] = (0.02, 0.05, 0.10),
         logger: logging.Logger | None = None,
         applied_idx: int = 0,
         last_snapshot_index: int = 0,
@@ -36,6 +62,7 @@ class StateMachine:
         self._store = store
         self._apply_ch = apply_ch
         self._snapshot_threshold = snapshot_threshold
+        self._retry_backoffs = retry_backoffs
         self._logger = logger or logging.getLogger("raftkv.kv")
 
         self._lock = asyncio.Lock()
@@ -44,6 +71,7 @@ class StateMachine:
         self._waiters: dict[int, list[asyncio.Future[None]]] = {}
         self._stop_event = asyncio.Event()
         self._stopped = False
+        self._failed_error: StateMachineApplyError | None = None
         self._task: asyncio.Task[None] | None = None
 
     @classmethod
@@ -54,6 +82,7 @@ class StateMachine:
         apply_ch: asyncio.Queue[ApplyMsg],
         *,
         snapshot_threshold: int = 500,
+        retry_backoffs: tuple[float, ...] = (0.02, 0.05, 0.10),
         logger: logging.Logger | None = None,
     ) -> StateMachine:
         last_applied = await store.last_applied_kv()
@@ -70,6 +99,7 @@ class StateMachine:
             store,
             apply_ch,
             snapshot_threshold=snapshot_threshold,
+            retry_backoffs=retry_backoffs,
             logger=logger,
             applied_idx=last_applied,
             last_snapshot_index=snap.last_included_index,
@@ -79,6 +109,10 @@ class StateMachine:
     def applied_index(self) -> int:
         return self._applied_idx
 
+    @property
+    def failure_reason(self) -> str | None:
+        return str(self._failed_error) if self._failed_error is not None else None
+
     def start(self) -> None:
         if self._task is not None or self._stopped:
             return
@@ -87,14 +121,20 @@ class StateMachine:
     async def stop(self) -> None:
         async with self._lock:
             if self._stopped:
-                return
-            self._stopped = True
-            self._stop_event.set()
-            for futs in self._waiters.values():
-                for fut in futs:
-                    if not fut.done():
-                        fut.set_exception(ShutdownError("state machine stopped"))
-            self._waiters.clear()
+                pass
+            else:
+                self._stopped = True
+                self._stop_event.set()
+                err: Exception = (
+                    self._failed_error
+                    if self._failed_error is not None
+                    else ShutdownError("state machine stopped")
+                )
+                for futs in self._waiters.values():
+                    for fut in futs:
+                        if not fut.done():
+                            fut.set_exception(err)
+                self._waiters.clear()
 
         task = self._task
         self._task = None
@@ -108,6 +148,8 @@ class StateMachine:
             return
         loop = asyncio.get_running_loop()
         async with self._lock:
+            if self._failed_error is not None:
+                raise self._failed_error
             if self._stopped:
                 raise ShutdownError("state machine stopped")
             if self._applied_idx >= index:
@@ -142,18 +184,63 @@ class StateMachine:
             while not self._stopped:
                 msg = await self._apply_ch.get()
                 if msg.snapshot_valid and msg.snapshot is not None:
-                    await self._apply_snapshot(msg.snapshot)
+                    ok = await self._apply_snapshot(msg.snapshot)
                 elif msg.command_valid and msg.command is not None:
-                    await self._apply_command(msg.command)
+                    ok = await self._apply_command(msg.command)
+                else:
+                    ok = True
+                if not ok:
+                    return
         except asyncio.CancelledError:
             return
 
-    async def _apply_command(self, entry: LogEntry) -> None:
+    async def _execute_with_retry(
+        self, index: int, op: Callable[[], Awaitable[None]]
+    ) -> bool:
+        attempts = len(self._retry_backoffs) + 1
+        for attempt in range(attempts):
+            try:
+                await op()
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if is_transient_storage_error(exc) and attempt < len(self._retry_backoffs):
+                    delay = self._retry_backoffs[attempt]
+                    self._logger.warning(
+                        "transient apply error at index=%d (attempt %d/%d): %s",
+                        index,
+                        attempt + 1,
+                        attempts,
+                        exc,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                await self._enter_failed_state(index, exc)
+                return False
+        return False
+
+    async def _enter_failed_state(self, index: int, exc: Exception) -> None:
+        err = StateMachineApplyError(
+            f"permanent state machine apply failure at index {index}: {exc}"
+        )
+        self._logger.error("%s", err)
+        async with self._lock:
+            self._failed_error = err
+            self._stopped = True
+            self._stop_event.set()
+            for futs in self._waiters.values():
+                for fut in futs:
+                    if not fut.done():
+                        fut.set_exception(err)
+            self._waiters.clear()
+
+    async def _apply_command(self, entry: LogEntry) -> bool:
         if entry.index <= self._applied_idx:
             # Never move applied index backwards or re-apply stale indices.
-            return
+            return True
 
-        try:
+        async def apply_op() -> None:
             if entry.type == CommandType.NOOP:
                 await self._store.apply_kv_noop(entry.index)
             elif entry.type == CommandType.SET:
@@ -166,9 +253,9 @@ class StateMachine:
                 await self._store.apply_kv_delete(entry.index, str(payload["key"]))
             else:
                 await self._store.apply_kv_noop(entry.index)
-        except Exception as exc:
-            self._logger.error("failed to apply command index=%d: %s", entry.index, exc)
-            return
+
+        if not await self._execute_with_retry(entry.index, apply_op):
+            return False
 
         await self._mark_applied(entry.index)
 
@@ -178,22 +265,23 @@ class StateMachine:
             and entry.index - self._last_snapshot_index >= self._snapshot_threshold
         ):
             await self._maybe_compact(entry.index)
+        return True
 
-    async def _apply_snapshot(self, snap: Snapshot) -> None:
+    async def _apply_snapshot(self, snap: Snapshot) -> bool:
         if snap.last_included_index <= self._applied_idx:
-            return
-        try:
+            return True
+
+        async def restore_op() -> None:
             await self._store.restore_kv_snapshot(snap.last_included_index, snap.data)
-        except Exception as exc:
-            self._logger.error(
-                "failed to restore snapshot index=%d: %s", snap.last_included_index, exc
-            )
-            return
+
+        if not await self._execute_with_retry(snap.last_included_index, restore_op):
+            return False
 
         async with self._lock:
             if snap.last_included_index > self._last_snapshot_index:
                 self._last_snapshot_index = snap.last_included_index
         await self._mark_applied(snap.last_included_index)
+        return True
 
     async def _maybe_compact(self, up_to_index: int) -> None:
         try:

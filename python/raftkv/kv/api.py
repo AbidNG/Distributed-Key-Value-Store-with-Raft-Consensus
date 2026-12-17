@@ -23,6 +23,7 @@ from raftkv.raft.types import (
     RaftTimeoutError,
     Role,
     ShutdownError,
+    StateMachineApplyError,
 )
 from raftkv.storage.sqlite_store import SQLiteStore
 from raftkv.transport.grpc_transport import GRPCTransport
@@ -60,6 +61,7 @@ class KVServer:
         store: SQLiteStore,
         transport: GRPCTransport,
         *,
+        cors_origins: list[str] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._self = self_cfg
@@ -72,11 +74,12 @@ class KVServer:
         self._sm = sm
         self._store = store
         self._transport = transport
+        self._cors_origins = [o.strip() for o in (cors_origins or []) if o.strip()]
         self._logger = logger or logging.getLogger("raftkv.http")
         self.metrics = MetricsCollector(self_cfg.id)
 
         self._http_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(5.0),
+            timeout=httpx.Timeout(11.0),
             limits=httpx.Limits(
                 max_connections=128,
                 max_keepalive_connections=64,
@@ -98,12 +101,13 @@ class KVServer:
 
     def _build_app(self) -> FastAPI:
         app = FastAPI(title="RaftKV Python", version="1.0.0")
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_methods=["GET", "PUT", "POST", "DELETE", "OPTIONS"],
-            allow_headers=["Content-Type"],
-        )
+        if self._cors_origins:
+            app.add_middleware(
+                CORSMiddleware,
+                allow_origins=self._cors_origins,
+                allow_methods=["GET", "PUT", "POST", "DELETE", "OPTIONS"],
+                allow_headers=["Content-Type"],
+            )
 
         @app.exception_handler(RequestValidationError)
         async def _validation_handler(
@@ -158,6 +162,17 @@ class KVServer:
                 return JSONResponse(status_code=503, content=body.model_dump())
 
             st = await self._rf.status()
+            if (sm_err := self._sm.failure_reason) is not None:
+                body = ReadyResponse(
+                    ready=False,
+                    node_id=st.id,
+                    role=st.role,
+                    term=st.term,
+                    leader_id=st.leader_id,
+                    reason=sm_err,
+                )
+                return JSONResponse(status_code=503, content=body.model_dump())
+
             if not st.leader_id:
                 body = ReadyResponse(
                     ready=False,
@@ -223,6 +238,8 @@ class KVServer:
                         snapshot_term=st.snapshot_term,
                     ).model_dump(),
                 )
+            except ValueError as exc:
+                return self._error_json(413, str(exc))
             except Exception as exc:
                 return self._error_json(500, str(exc))
 
@@ -521,6 +538,16 @@ class KVServer:
 
         items = await self._store.list_kv()
         keys = sorted(items.keys())
+        limit_raw = request.query_params.get("limit")
+        offset_raw = request.query_params.get("offset")
+        if offset_raw is not None or limit_raw is not None:
+            try:
+                offset = max(0, int(offset_raw)) if offset_raw is not None else 0
+                limit = max(0, int(limit_raw)) if limit_raw is not None else len(keys)
+            except ValueError:
+                return self._error_json(400, "limit and offset must be integers")
+            keys = keys[offset : offset + limit]
+            items = {k: items[k] for k in keys}
         self.metrics.inc_read(read_dur)
         return JSONResponse(
             status_code=200,
@@ -670,6 +697,8 @@ class KVServer:
                     leader_id=leader_id or None,
                 ).model_dump(exclude_none=True),
             )
+        if isinstance(exc, StateMachineApplyError):
+            return self._error_json(503, str(exc))
         if isinstance(exc, (RaftTimeoutError, TimeoutError)):
             return self._error_json(504, str(exc))
         if isinstance(exc, ShutdownError):

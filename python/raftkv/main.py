@@ -12,6 +12,10 @@ from raftkv.kv import KVServer, StateMachine
 from raftkv.raft import ApplyMsg, Config, PeerConfig, Raft
 from raftkv.storage import SQLiteStore
 from raftkv.transport import GRPCTransport
+from raftkv.transport.grpc_transport import (
+    _SNAPSHOT_HEADER_RESERVE_BYTES,
+    DEFAULT_MAX_GRPC_MSG_BYTES,
+)
 
 
 def _env_str(key: str, default: str) -> str:
@@ -98,9 +102,16 @@ async def _run_node(args: argparse.Namespace) -> None:
     db_path = data_dir / "raftkv.db"
 
     store = await SQLiteStore.open(db_path, no_sync=args.no_sync)
-    transport = GRPCTransport(args.id, args.raft_addr, remote_peers, logger=logger)
+    transport = GRPCTransport(
+        args.id,
+        args.raft_addr,
+        remote_peers,
+        max_message_bytes=args.max_grpc_msg_bytes,
+        logger=logger,
+    )
     apply_ch: asyncio.Queue[ApplyMsg] = asyncio.Queue(maxsize=256)
 
+    max_snapshot_bytes = max(1, args.max_grpc_msg_bytes - _SNAPSHOT_HEADER_RESERVE_BYTES)
     rf = await Raft.create(
         Config(
             self=self_cfg,
@@ -109,6 +120,7 @@ async def _run_node(args: argparse.Namespace) -> None:
             election_timeout_max=args.election_max,
             heartbeat_interval=args.heartbeat,
             snapshot_threshold=args.snapshot_threshold,
+            max_snapshot_bytes=max_snapshot_bytes,
             logger=logger,
         ),
         store,
@@ -124,7 +136,17 @@ async def _run_node(args: argparse.Namespace) -> None:
         snapshot_threshold=args.snapshot_threshold,
         logger=logger,
     )
-    srv = KVServer(self_cfg, remote_peers, rf, sm, store, transport, logger=logger)
+    cors_origins = [o.strip() for o in args.cors_origins.split(",") if o.strip()]
+    srv = KVServer(
+        self_cfg,
+        remote_peers,
+        rf,
+        sm,
+        store,
+        transport,
+        cors_origins=cors_origins,
+        logger=logger,
+    )
 
     await transport.start()
     sm.start()
@@ -182,6 +204,12 @@ def main() -> None:
         type=float,
         default=_env_float("HEARTBEAT_INTERVAL", 0.100),
     )
+    parser.add_argument(
+        "--max-grpc-msg-bytes",
+        type=int,
+        default=_env_int("MAX_GRPC_MSG_BYTES", DEFAULT_MAX_GRPC_MSG_BYTES),
+    )
+    parser.add_argument("--cors-origins", default=_env_str("CORS_ORIGINS", ""))
     parser.add_argument("--log-level", default=_env_str("LOG_LEVEL", "info"))
     parser.add_argument(
         "--no-sync",

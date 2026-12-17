@@ -26,6 +26,7 @@ from .types import (
     Role,
     ShutdownError,
     Snapshot,
+    StateMachineApplyError,
     Status,
 )
 
@@ -51,6 +52,7 @@ __all__ = [
     "Role",
     "ShutdownError",
     "Snapshot",
+    "StateMachineApplyError",
     "Status",
     "Storage",
     "Transport",

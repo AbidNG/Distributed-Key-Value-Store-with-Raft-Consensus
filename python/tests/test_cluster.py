@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,9 +11,21 @@ import httpx
 import pytest
 
 from raftkv.kv import KVServer, StateMachine
-from raftkv.raft import ApplyMsg, Config, PeerConfig, Raft, Snapshot
+from raftkv.raft import (
+    ApplyMsg,
+    Config,
+    InstallSnapshotArgs,
+    PeerConfig,
+    Raft,
+    Snapshot,
+    StateMachineApplyError,
+)
 from raftkv.storage import SQLiteStore
 from raftkv.transport import GRPCTransport
+from raftkv.transport.grpc_transport import (
+    _SNAPSHOT_HEADER_RESERVE_BYTES,
+    DEFAULT_MAX_GRPC_MSG_BYTES,
+)
 
 
 def _free_addr() -> str:
@@ -34,7 +47,15 @@ class ClusterNode:
 
 
 class E2ECluster:
-    def __init__(self, tmp_dir: Path, *, snapshot_threshold: int = 0) -> None:
+    def __init__(
+        self,
+        tmp_dir: Path,
+        *,
+        snapshot_threshold: int = 0,
+        max_grpc_msg_bytes: int = DEFAULT_MAX_GRPC_MSG_BYTES,
+        cors_origins: list[str] | None = None,
+        retry_backoffs: tuple[float, ...] = (0.02, 0.05, 0.10),
+    ) -> None:
         self.ids = ["node1", "node2", "node3"]
         self.configs = {
             nid: PeerConfig(id=nid, raft_addr=_free_addr(), http_addr=_free_addr())
@@ -43,7 +64,10 @@ class E2ECluster:
         self.db_paths = {nid: tmp_dir / f"{nid}.db" for nid in self.ids}
         self.nodes: dict[str, ClusterNode] = {}
         self.snapshot_threshold = snapshot_threshold
-        self.client = httpx.AsyncClient(timeout=httpx.Timeout(6.0))
+        self.max_grpc_msg_bytes = max_grpc_msg_bytes
+        self.cors_origins = cors_origins
+        self.retry_backoffs = retry_backoffs
+        self.client = httpx.AsyncClient(timeout=httpx.Timeout(12.0))
 
     def _remote_peers(self, nid: str) -> list[PeerConfig]:
         return [self.configs[pid] for pid in self.ids if pid != nid]
@@ -59,7 +83,12 @@ class E2ECluster:
         peers = self._remote_peers(nid)
 
         store = await SQLiteStore.open(self.db_paths[nid], no_sync=True)
-        transport = GRPCTransport(nid, self_cfg.raft_addr, peers)
+        transport = GRPCTransport(
+            nid,
+            self_cfg.raft_addr,
+            peers,
+            max_message_bytes=self.max_grpc_msg_bytes,
+        )
         apply_q: asyncio.Queue[ApplyMsg] = asyncio.Queue(maxsize=256)
 
         rf = await Raft.create(
@@ -71,6 +100,9 @@ class E2ECluster:
                 heartbeat_interval=0.035,
                 rpc_timeout=0.080,
                 snapshot_threshold=self.snapshot_threshold,
+                max_snapshot_bytes=max(
+                    1024, self.max_grpc_msg_bytes - _SNAPSHOT_HEADER_RESERVE_BYTES
+                ),
             ),
             store,
             transport,
@@ -78,9 +110,21 @@ class E2ECluster:
         )
         transport.set_handler(rf)
         sm = await StateMachine.create(
-            rf, store, apply_q, snapshot_threshold=self.snapshot_threshold
+            rf,
+            store,
+            apply_q,
+            snapshot_threshold=self.snapshot_threshold,
+            retry_backoffs=self.retry_backoffs,
         )
-        srv = KVServer(self_cfg, peers, rf, sm, store, transport)
+        srv = KVServer(
+            self_cfg,
+            peers,
+            rf,
+            sm,
+            store,
+            transport,
+            cors_origins=self.cors_origins,
+        )
 
         await transport.start()
         sm.start()
@@ -560,3 +604,228 @@ async def test_grpc_transport_empty_host_bind() -> None:
         assert tr.addr.startswith("127.0.0.1:")
     finally:
         await tr.stop()
+
+
+@pytest.mark.asyncio
+async def test_state_machine_apply_transient_error_retries_and_succeeds(
+    tmp_path: Path,
+) -> None:
+    c = E2ECluster(tmp_path, retry_backoffs=(0.01, 0.02, 0.04))
+    await c.start_all()
+    try:
+        leader = await c.wait_leader()
+        store = c.nodes[leader].store
+        orig_set = store.apply_kv_set
+        attempts = 0
+
+        async def flaky_set(index: int, key: str, value: str) -> None:
+            nonlocal attempts
+            if key == "retry_k":
+                attempts += 1
+                if attempts <= 2:
+                    raise sqlite3.OperationalError("database is locked")
+            await orig_set(index, key, value)
+
+        store.apply_kv_set = flaky_set  # type: ignore[method-assign]
+
+        code, body = await c.put_kv(leader, "retry_k", "retry_v")
+        assert code == 200
+        assert body["value"] == "retry_v"
+        assert attempts == 3
+        await c.wait_key_on_all("retry_k", "retry_v")
+
+        ready = await c.client.get(f"http://{c.configs[leader].http_addr}/ready")
+        assert ready.status_code == 200
+    finally:
+        await c.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_state_machine_apply_permanent_failure_stops_and_fails_ready(
+    tmp_path: Path,
+) -> None:
+    c = E2ECluster(tmp_path, retry_backoffs=(0.01, 0.02))
+    await c.start_all()
+    try:
+        leader = await c.wait_leader()
+        follower = next(nid for nid in c.ids if nid != leader)
+        assert (await c.put_kv(leader, "ok_before", "1"))[0] == 200
+        await c.wait_key_on_all("ok_before", "1")
+
+        # Inject a permanent storage failure on one follower and ensure it stops
+        # before advancing past the failed committed index.
+        f_node = c.nodes[follower]
+        orig_set = f_node.store.apply_kv_set
+
+        async def broken_set(index: int, key: str, value: str) -> None:
+            if key == "perm_k":
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            await orig_set(index, key, value)
+
+        f_node.store.apply_kv_set = broken_set  # type: ignore[method-assign]
+
+        # Cluster still has quorum (leader + other follower), so write commits.
+        applied_before_perm = f_node.sm.applied_index
+        assert (await c.put_kv(leader, "perm_k", "v_fail"))[0] == 200
+
+        with pytest.raises(StateMachineApplyError):
+            await f_node.sm.wait_applied(applied_before_perm + 1, timeout=3.0)
+        assert f_node.sm.failure_reason is not None
+        assert "permanent state machine apply failure" in f_node.sm.failure_reason
+
+        ready = await c.client.get(f"http://{f_node.cfg.http_addr}/ready")
+        assert ready.status_code == 503
+        ready_body = ready.json()
+        assert ready_body["ready"] is False
+        assert "permanent state machine apply failure" in ready_body["reason"]
+
+        applied_before_next = f_node.sm.applied_index
+
+        # Subsequent committed entry must NEVER skip past the failed entry on that node.
+        assert (await c.put_kv(leader, "never_skip", "v_next"))[0] == 200
+        await asyncio.sleep(0.15)
+        assert f_node.sm.applied_index == applied_before_next
+        assert await f_node.store.get_kv("perm_k") == ("", False)
+        assert await f_node.store.get_kv("never_skip") == ("", False)
+
+        # wait_applied on the halted node must fail immediately with StateMachineApplyError.
+        with pytest.raises(StateMachineApplyError):
+            await f_node.sm.wait_applied(applied_before_next + 1, timeout=1.0)
+    finally:
+        await c.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_grpc_large_snapshot_over_4mib_and_oversized_rejection(
+    tmp_path: Path,
+) -> None:
+    max_msg = 8 * 1024 * 1024
+    c = E2ECluster(tmp_path, max_grpc_msg_bytes=max_msg)
+    await c.start_all()
+    try:
+        leader = await c.wait_leader()
+        follower = next(nid for nid in c.ids if nid != leader)
+        l_node = c.nodes[leader]
+
+        # Test explicit rejection on both Raft.snapshot and gRPC send_install_snapshot.
+        oversized = b"x" * max_msg
+        with pytest.raises(ValueError, match="exceeds"):
+            await l_node.rf.snapshot(0, oversized)
+        with pytest.raises(ValueError, match="exceeds"):
+            await l_node.transport.send_install_snapshot(
+                follower,
+                InstallSnapshotArgs(
+                    term=1,
+                    leader_id=leader,
+                    last_included_index=1,
+                    last_included_term=1,
+                    data=oversized,
+                ),
+                1.0,
+            )
+
+        # Stop follower, write >4.5 MiB (exceeding gRPC's default 4 MiB frame limit),
+        # compact into a snapshot on leader, then restart follower to test real gRPC transfer.
+        await c.stop_node(follower)
+        chunk = "A" * (100 * 1024)
+        for i in range(48):
+            code, _ = await c.put_kv(leader, f"big:{i:02d}", chunk)
+            assert code == 200
+
+        snap_resp = await c.client.post(f"http://{l_node.cfg.http_addr}/cluster/snapshot")
+        assert snap_resp.status_code == 200
+        assert snap_resp.json()["snapshot_index"] >= 48
+        saved_snap = await l_node.store.load_snapshot()
+        assert len(saved_snap.data) > 4 * 1024 * 1024
+
+        await c.start_node(follower)
+        await c.wait_key_on_all("big:00", chunk, timeout=8.0)
+        await c.wait_key_on_all("big:47", chunk, timeout=8.0)
+    finally:
+        await c.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_cors_disabled_by_default_explicit_origins_and_dashboard_xss(
+    tmp_path: Path,
+) -> None:
+    # Default: wildcard CORS disabled.
+    c1 = E2ECluster(tmp_path / "default")
+    await c1.start_all()
+    try:
+        leader = await c1.wait_leader()
+        r = await c1.client.get(
+            f"http://{c1.configs[leader].http_addr}/cluster/status",
+            headers={"Origin": "https://evil.example"},
+        )
+        assert r.status_code == 200
+        assert "access-control-allow-origin" not in r.headers
+
+        dash = await c1.client.get(f"http://{c1.configs[leader].http_addr}/dashboard")
+        assert dash.status_code == 200
+        assert "function escapeHtml(" in dash.text
+        assert "escapeHtml(n.id)" in dash.text
+    finally:
+        await c1.shutdown_all()
+
+    # Explicit CORS allow-list.
+    c2 = E2ECluster(tmp_path / "explicit", cors_origins=["https://ui.example.com"])
+    await c2.start_all()
+    try:
+        leader2 = await c2.wait_leader()
+        allowed = await c2.client.get(
+            f"http://{c2.configs[leader2].http_addr}/cluster/status",
+            headers={"Origin": "https://ui.example.com"},
+        )
+        assert allowed.headers.get("access-control-allow-origin") == "https://ui.example.com"
+
+        disallowed = await c2.client.get(
+            f"http://{c2.configs[leader2].http_addr}/cluster/status",
+            headers={"Origin": "https://evil.example"},
+        )
+        assert "access-control-allow-origin" not in disallowed.headers
+    finally:
+        await c2.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_cluster_asymmetric_network_partition(tmp_path: Path) -> None:
+    c = E2ECluster(tmp_path)
+    await c.start_all()
+    try:
+        old_leader = await c.wait_leader()
+        f1, f2 = (nid for nid in c.ids if nid != old_leader)
+        assert (await c.put_kv(old_leader, "asym", "v1"))[0] == 200
+        await c.wait_key_on_all("asym", "v1")
+
+        # Asymmetric link failure:
+        # - old_leader <-> f1 blocked both ways
+        # - old_leader -> f2 fails when f2 rejects inbound from old_leader (one-way)
+        # - f1 <-> f2 remain connected and form a majority.
+        c.nodes[old_leader].transport.set_blocked(f1, True)
+        c.nodes[f1].transport.set_blocked(old_leader, True)
+        c.nodes[f2].transport.set_blocked(old_leader, True)
+
+        # Wait until f1 or f2 wins a majority election.
+        deadline = time.monotonic() + 5.0
+        new_leader = ""
+        while time.monotonic() < deadline:
+            for nid in (f1, f2):
+                ok, _, _ = await c.nodes[nid].rf.is_leader()
+                if ok:
+                    new_leader = nid
+                    break
+            if new_leader:
+                break
+            await asyncio.sleep(0.025)
+        assert new_leader in (f1, f2)
+
+        assert (await c.put_kv(new_leader, "asym", "v2"))[0] == 200
+
+        # Heal asymmetric blocks and verify full convergence.
+        c.nodes[old_leader].transport.set_blocked(f1, False)
+        c.nodes[f1].transport.set_blocked(old_leader, False)
+        c.nodes[f2].transport.set_blocked(old_leader, False)
+        await c.wait_key_on_all("asym", "v2", timeout=5.0)
+    finally:
+        await c.shutdown_all()

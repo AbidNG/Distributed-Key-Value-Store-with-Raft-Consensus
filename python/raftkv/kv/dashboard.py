@@ -146,6 +146,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
+function escapeHtml(val) {
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 async function refresh() {
   try {
     const res = await fetch('/cluster/status');
@@ -153,7 +162,8 @@ async function refresh() {
     document.getElementById('sub').textContent = 'Viewing from ' + data.node_id + ' (' + data.role + ') • Keys stored: ' + data.total_keys;
     const badge = document.getElementById('health-badge');
     badge.textContent = data.cluster_health;
-    badge.className = 'badge ' + data.cluster_health;
+    const safeHealth = ['healthy', 'degraded', 'unhealthy'].includes(data.cluster_health) ? data.cluster_health : 'unhealthy';
+    badge.className = 'badge ' + safeHealth;
 
     document.getElementById('m-leader').textContent = data.current_leader || 'None';
     document.getElementById('m-term').textContent = data.term;
@@ -168,18 +178,19 @@ async function refresh() {
       let repHtml = '';
       if (n.status === 'Leader' && n.peer_replication) {
         repHtml = Object.entries(n.peer_replication).map(([pid, r]) =>
-          '<div class="kv-row"><span class="muted">Peer ' + pid + '</span><span>next=' + r.next_index + ' match=' + r.match_index + (r.reachable ? ' ✓' : ' ✗') + '</span></div>'
+          '<div class="kv-row"><span class="muted">Peer ' + escapeHtml(pid) + '</span><span>next=' + escapeHtml(r.next_index) + ' match=' + escapeHtml(r.match_index) + (r.reachable ? ' ✓' : ' ✗') + '</span></div>'
         ).join('');
       }
+      const safeRole = ['Leader', 'Follower', 'Candidate', 'Offline'].includes(n.status) ? n.status : 'Offline';
       const card = document.createElement('div');
       card.className = 'card';
       card.innerHTML =
-        '<div class="node-head"><strong>' + n.id + '</strong><span class="role-pill role-' + n.status + '">' + n.status + '</span></div>' +
-        '<div class="kv-row"><span class="muted">Term</span><span>' + n.term + '</span></div>' +
-        '<div class="kv-row"><span class="muted">Commit / Applied</span><span>' + n.commit_index + ' / ' + n.last_applied + '</span></div>' +
-        '<div class="kv-row"><span class="muted">Last Log / Snapshot</span><span>' + n.last_log_index + ' / ' + n.snapshot_index + '</span></div>' +
-        '<div class="kv-row"><span class="muted">Keys / Writes</span><span>' + n.key_count + ' / ' + n.successful_writes + '</span></div>' +
-        '<div class="kv-row"><span class="muted">HTTP / Raft</span><span>' + n.http_addr + '</span></div>' +
+        '<div class="node-head"><strong>' + escapeHtml(n.id) + '</strong><span class="role-pill role-' + safeRole + '">' + escapeHtml(n.status) + '</span></div>' +
+        '<div class="kv-row"><span class="muted">Term</span><span>' + escapeHtml(n.term) + '</span></div>' +
+        '<div class="kv-row"><span class="muted">Commit / Applied</span><span>' + escapeHtml(n.commit_index) + ' / ' + escapeHtml(n.last_applied) + '</span></div>' +
+        '<div class="kv-row"><span class="muted">Last Log / Snapshot</span><span>' + escapeHtml(n.last_log_index) + ' / ' + escapeHtml(n.snapshot_index) + '</span></div>' +
+        '<div class="kv-row"><span class="muted">Keys / Writes</span><span>' + escapeHtml(n.key_count) + ' / ' + escapeHtml(n.successful_writes) + '</span></div>' +
+        '<div class="kv-row"><span class="muted">HTTP / Raft</span><span>' + escapeHtml(n.http_addr) + '</span></div>' +
         repHtml;
       grid.appendChild(card);
     }

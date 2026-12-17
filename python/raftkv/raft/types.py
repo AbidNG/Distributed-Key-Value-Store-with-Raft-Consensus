@@ -28,6 +28,10 @@ class RaftTimeoutError(RaftError):
     """Raised when a consensus operation times out."""
 
 
+class StateMachineApplyError(RaftError):
+    """Raised when the KV state machine encounters an unrecoverable storage apply failure."""
+
+
 class Role(IntEnum):
     FOLLOWER = 0
     CANDIDATE = 1
@@ -105,6 +109,7 @@ class Config:
     heartbeat_interval: float = 0.100
     rpc_timeout: float = 0.150
     snapshot_threshold: int = 500
+    max_snapshot_bytes: int = 63 * 1024 * 1024
     logger: logging.Logger | None = None
     seed: int | None = None
     clock: Callable[[], float] | None = None
@@ -124,6 +129,7 @@ class Config:
             heartbeat_interval=hb,
             rpc_timeout=rpc_t,
             snapshot_threshold=self.snapshot_threshold,
+            max_snapshot_bytes=self.max_snapshot_bytes,
             logger=logger,
             seed=self.seed,
             clock=clock,

@@ -60,7 +60,9 @@ flowchart TB
 - **Log Replication & Rollback**:
   - `handle_append_entries` implements `prev_log_index`/`prev_log_term` verification, suffix truncation before log append, `conflict_term`/`conflict_index` fast rollback, and Figure 2 Rule 5 (`commit_index = min(leader_commit, prev_index + len(entries))`).
   - `_replicate_to_peer` ignores stale rejections (`prev_log_index < match_index[peer]`) and clamps `next_index >= match_index + 1`.
-- **Persistence Before Acknowledgment**: `HardState`, log truncations/appends, and snapshots are persisted to `SQLiteStore` **before** mutating in-memory consensus state or acknowledging RPCs. Storage failures abort vote grants, elections, and log updates safely.
+- **Per-Peer Replication Serialization**: Each peer (`_peer_rep_locks` + `_peer_rep_pending`) serializes `AppendEntries` / `InstallSnapshot` replication so overlapping heartbeats, proposals, and snapshot transfers never race out-of-order RPCs to the same follower.
+- **State-Machine Fail-Stop & Retry**: `StateMachine` retries only transient storage errors (`sqlite3.OperationalError` lock/busy, `EAGAIN`, `EBUSY`, `EINTR`, `BlockingIOError`, `TimeoutError`) with bounded backoff. Permanent storage errors immediately halt further state-machine progression (`failure_reason`), mark `/ready` as `503 Service Unavailable`, fail waiting clients with `StateMachineApplyError`, and never advance `applied_index` past an unapplied committed entry.
+- **Persistence Before Acknowledgment**: `HardState`, log truncations/appends, and snapshots are persisted to `SQLiteStore` **before** mutating in-memory consensus state or acknowledging RPCs. `propose()` shields `append_logs()` against `asyncio.CancelledError` so caller cancellation cannot tear in-flight SQLite writes vs. in-memory log state. Storage failures abort vote grants, elections, and log updates safely.
 - **Task Tracking & Shutdown**: Every background loop and fan-out RPC task is tracked in `_loop_tasks` / `_rpc_tasks` and cleanly cancelled/awaited on `stop()`.
 
 ---
@@ -76,6 +78,7 @@ flowchart TB
 ## RPC Transport (`python/raftkv/transport/grpc_transport.py`)
 
 - Uses `grpc.aio.server()` and pooled `grpc.aio.insecure_channel` stubs compiled from `proto/raft/v1/raft.proto`.
+- Configures matching `grpc.max_send_message_length` and `grpc.max_receive_message_length` on both server and client channels via `MAX_GRPC_MSG_BYTES` / `--max-grpc-msg-bytes` (default `64 MiB`), enforcing an explicit snapshot payload ceiling (`max_message_bytes - 64 KiB` header reserve) before transfer or creation rather than truncating or hitting gRPC's 4 MiB default limit.
 - Enforces per-RPC `timeout` deadlines on every outbound `RequestVote`, `AppendEntries`, and `InstallSnapshot` call.
 - Normalizes `:port` listen addresses to `0.0.0.0:port` for container compatibility.
 - Tracks `rpc_requests` and `rpc_failures` by RPC method and closes all open channels cleanly on `stop()`.
@@ -105,4 +108,5 @@ flowchart TB
 1. **Single-Process Event Loop & GIL**: Each Python node runs HTTP (`uvicorn`), gRPC (`grpc.aio`), and Raft consensus on one `asyncio` event loop thread, increasing CPU usage and limiting peak read throughput relative to Go.
 2. **No Write Group-Commit Batching**: Like the Go baseline, each `PUT`/`DELETE` performs an individual log append + `fsync`, bounding write throughput.
 3. **Static 3-Node Membership**: Dynamic cluster membership changes (`AddNode`/`RemoveNode`) are not implemented.
-4. **Plaintext Transport**: Inter-node gRPC and REST HTTP traffic run without TLS/mTLS or bearer authentication.
+4. **Lab-Only Plaintext Transport & Auth**: Inter-node gRPC and REST HTTP traffic run without TLS/mTLS or bearer authentication (`CORS_ORIGINS` is disabled by default and should remain allow-listed). **Deploy only inside isolated, trusted lab or container networks**; put TLS/mTLS, authentication, and network-policy isolation in front of HTTP and gRPC endpoints before exposing them to untrusted networks.
+5. **Single-Payload Snapshots**: Snapshot installation sends the compacted snapshot in a single bounded gRPC message up to `MAX_GRPC_MSG_BYTES` (`64 MiB` default, `63 MiB` payload limit); datasets exceeding that limit require increasing `MAX_GRPC_MSG_BYTES` or adding chunked snapshot streaming.
