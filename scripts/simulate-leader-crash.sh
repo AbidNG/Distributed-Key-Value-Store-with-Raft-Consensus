@@ -53,7 +53,8 @@ done
 echo "New leader elected: $NEW_LEADER"
 curl -sf -X PUT "http://127.0.0.1:$(port_for "$NEW_LEADER")/kv/sim:leader_crash" -H "Content-Type: application/json" -d '{"value":"after"}' >/dev/null
 
-"$ROOT_DIR/bin/raftkv" \
+VENV_PY="$ROOT_DIR/.venv/bin/python"
+PYTHONPATH="$ROOT_DIR" "$VENV_PY" -m raftkv.main \
   --id="$LEADER" \
   --http-addr="127.0.0.1:$(port_for "$LEADER")" \
   --raft-addr="127.0.0.1:$(rport_for "$LEADER")" \

@@ -22,7 +22,8 @@ for i in 1 2 3; do
 done
 echo "Committed 3 writes while $FOLLOWER was down."
 
-"$ROOT_DIR/bin/raftkv" \
+VENV_PY="$ROOT_DIR/.venv/bin/python"
+PYTHONPATH="$ROOT_DIR" "$VENV_PY" -m raftkv.main \
   --id="$FOLLOWER" \
   --http-addr="127.0.0.1:$(port_for "$FOLLOWER")" \
   --raft-addr="127.0.0.1:$(rport_for "$FOLLOWER")" \

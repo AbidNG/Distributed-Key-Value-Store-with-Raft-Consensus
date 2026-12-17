@@ -1,6 +1,8 @@
 services:
   node1:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: raftkv-node1
     hostname: node1
     environment:
@@ -19,14 +21,17 @@ services:
     networks:
       - raftnet
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ready"]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 6
+    stop_grace_period: 15s
     restart: unless-stopped
 
   node2:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: raftkv-node2
     hostname: node2
     environment:
@@ -45,14 +50,17 @@ services:
     networks:
       - raftnet
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ready"]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 6
+    stop_grace_period: 15s
     restart: unless-stopped
 
   node3:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: raftkv-node3
     hostname: node3
     environment:
@@ -71,10 +79,11 @@ services:
     networks:
       - raftnet
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ready"]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 6
+    stop_grace_period: 15s
     restart: unless-stopped
 
   prometheus:
