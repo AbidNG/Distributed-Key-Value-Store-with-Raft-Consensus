@@ -4,15 +4,32 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-BIN="$ROOT_DIR/bin/raftkv"
-if [[ ! -x "$BIN" ]]; then
-  echo "Building raftkv binary..."
-  go build -o "$BIN" ./cmd/raftkv
+VENV_PY="$ROOT_DIR/.venv/bin/python"
+if [[ ! -x "$VENV_PY" ]]; then
+  echo "Python virtualenv not found at $ROOT_DIR/.venv" >&2
+  echo "Create it with: python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt" >&2
+  exit 1
 fi
 
+export PYTHONPATH="$ROOT_DIR"
 mkdir -p "$ROOT_DIR/data/logs" "$ROOT_DIR/data/pids"
 
-PEERS="node1=127.0.0.1:9081|127.0.0.1:8081,node2=127.0.0.1:9082|127.0.0.1:8082,node3=127.0.0.1:9083|127.0.0.1:8083"
+H1="${HTTP_PORT_1:-8081}"
+H2="${HTTP_PORT_2:-8082}"
+H3="${HTTP_PORT_3:-8083}"
+R1="${RAFT_PORT_1:-9081}"
+R2="${RAFT_PORT_2:-9082}"
+R3="${RAFT_PORT_3:-9083}"
+
+PEERS="node1=127.0.0.1:$R1|127.0.0.1:$H1,node2=127.0.0.1:$R2|127.0.0.1:$H2,node3=127.0.0.1:$R3|127.0.0.1:$H3"
+
+check_port_free() {
+  local port="$1"
+  if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "ERROR: Port $port is already in use. Stop existing process or override HTTP_PORT_*/RAFT_PORT_*." >&2
+    exit 1
+  fi
+}
 
 start_node() {
   local id="$1"
@@ -25,7 +42,10 @@ start_node() {
     return
   fi
 
-  "$BIN" \
+  check_port_free "$http_port"
+  check_port_free "$raft_port"
+
+  "$VENV_PY" -m raftkv.main \
     --id="$id" \
     --http-addr="127.0.0.1:$http_port" \
     --raft-addr="127.0.0.1:$raft_port" \
@@ -34,20 +54,27 @@ start_node() {
     --log-level=info \
     > "$ROOT_DIR/data/logs/$id.log" 2>&1 &
 
-  echo $! > "$pid_file"
-  echo "Started $id (PID $!, HTTP :$http_port, Raft :$raft_port)"
+  local pid=$!
+  echo "$pid" > "$pid_file"
+  sleep 0.2
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "ERROR: $id exited immediately. Log:" >&2
+    cat "$ROOT_DIR/data/logs/$id.log" >&2 || true
+    exit 1
+  fi
+  echo "Started $id (PID $pid, HTTP :$http_port, gRPC :$raft_port)"
 }
 
-start_node node1 8081 9081
-start_node node2 8082 9082
-start_node node3 8083 9083
+start_node node1 "$H1" "$R1"
+start_node node2 "$H2" "$R2"
+start_node node3 "$H3" "$R3"
 
 echo "Waiting for Raft leader election..."
-for _ in $(seq 1 30); do
-  for port in 8081 8082 8083; do
+for _ in $(seq 1 40); do
+  for port in "$H1" "$H2" "$H3"; do
     if resp=$(curl -sf "http://127.0.0.1:$port/cluster/leader" 2>/dev/null); then
       echo "Cluster ready! Leader info: $resp"
-      echo "Dashboard: http://127.0.0.1:8081/dashboard"
+      echo "Dashboard: http://127.0.0.1:$H1/dashboard"
       exit 0
     fi
   done

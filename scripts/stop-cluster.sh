@@ -15,7 +15,7 @@ for pid_file in "$PID_DIR"/*.pid; do
   pid="$(cat "$pid_file")"
   if kill -0 "$pid" 2>/dev/null; then
     kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 20); do
+    for _ in $(seq 1 30); do
       if ! kill -0 "$pid" 2>/dev/null; then
         break
       fi

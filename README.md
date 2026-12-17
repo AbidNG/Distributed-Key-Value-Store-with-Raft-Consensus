@@ -1,20 +1,10 @@
 # Distributed Key-Value Store with Raft Consensus (`RaftKV`)
 
-A fault-tolerant, distributed key-value database implemented from scratch in **Go**, using the **Raft consensus algorithm** over **gRPC**, **BoltDB (`bbolt`)** for ACID persistent storage, and an **HTTP REST API** with an embedded real-time monitoring dashboard.
+A fault-tolerant, distributed key-value database implemented from scratch in **Python 3.12+** using the **Raft consensus algorithm**, **gRPC (`grpc.aio`)** replication, **SQLite WAL** ACID persistence, **linearizable `ReadIndex` reads**, log compaction snapshots, and a **FastAPI** HTTP REST API with an embedded monitoring dashboard.
 
 ---
 
-## Features
-
-- **From-Scratch Raft Consensus**: Leader election, randomized timeouts, split-vote handling, `RequestVote`, `AppendEntries` with `ConflictTerm`/`ConflictIndex` fast rollback, majority commitment (§5.4.2), leader no-op, and linearizable reads (`ReadIndex`).
-- **Snapshots & Log Compaction**: Automatic and manual state machine snapshots (`InstallSnapshot` RPC), atomic BoltDB log prefix compaction, and crash recovery for interrupted snapshot installations.
-- **Durable Storage per Node**: Isolated BoltDB database per node persisting `currentTerm`, `votedFor`, Raft log entries, snapshots, and committed KV state.
-- **HTTP REST API + Follower Forwarding**: `PUT`, `GET`, `DELETE`, and `GET /kv` operations transparently forwarded from followers to the current leader.
-- **Observability**: Built-in web dashboard (`/dashboard`), `/cluster/status`, `/cluster/leader`, `/cluster/nodes`, and Prometheus `/metrics` (plus an optional Prometheus + Grafana Docker Compose profile).
-
----
-
-## Architecture
+## Architecture Overview
 
 ```
                   +-----------------------------------+
@@ -27,232 +17,189 @@ A fault-tolerant, distributed key-value database implemented from scratch in **G
   | Node 1 :8081  |<------->| Node 2 :8082  |<------->| Node 3 :8083  |
   | HTTP + Raft   |  gRPC   | HTTP + Raft   |  gRPC   | HTTP + Raft   |
   | gRPC :9081    |  :908x  | gRPC :9082    |  :908x  | gRPC :9083    |
-  | BoltDB (n1)   |         | BoltDB (n2)   |         | BoltDB (n3)   |
+  | SQLite WAL    |         | SQLite WAL    |         | SQLite WAL    |
   +---------------+         +---------------+         +---------------+
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the Mermaid architecture diagram and Raft protocol decisions, and [docs/API.md](docs/API.md) for the complete REST API reference.
+- **Architecture, Raft consensus & storage design**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **REST API specification**: [docs/API.md](docs/API.md)
 
 ---
 
 ## Project Structure
 
 ```
-cmd/raftkv/main.go            Node binary entrypoint (flags & env vars)
-cmd/raftkv-bench/main.go      Load & latency/resource benchmark tool
-proto/raft/v1/raft.proto      Protobuf / gRPC service definitions
-internal/raft/                Core Raft consensus state machine & chaos tests
-internal/storage/             BoltDB persistence & snapshot storage
-internal/transport/           gRPC inter-node transport
-internal/kv/                  KV state machine, REST API, metrics, dashboard
-internal/cluster/             End-to-end 3-node gRPC+BoltDB+HTTP integration tests
-scripts/                      Cluster runners, demo, and failure simulations
-monitoring/                   Prometheus & Grafana configuration
-docs/                         Architecture & REST API documentation
+.
+├── Dockerfile                       # Python 3.12-slim container image
+├── docker-compose.yml               # 3-node cluster + Prometheus/Grafana profile
+├── Makefile                         # Test, lint, typecheck, demo, and Docker helpers
+├── pyproject.toml                   # Python packaging, pytest, ruff, strict mypy config
+├── requirements.txt                 # Production & test dependencies
+├── proto/raft/v1/raft.proto         # gRPC & Protobuf service definition
+├── raftkv/
+│   ├── main.py                      # Node CLI/env entrypoint (uvicorn + grpc.aio)
+│   ├── bench.py                     # Async benchmark & resource driver
+│   ├── proto/                       # Generated Python Protobuf & gRPC stubs
+│   ├── raft/                        # Asyncio Raft consensus engine, types, RPCs
+│   ├── storage/                     # Non-blocking SQLite WAL storage executor
+│   ├── transport/                   # Pooled grpc.aio transport + partition hooks
+│   └── kv/                          # StateMachine, FastAPI server, metrics, dashboard
+├── tests/
+│   ├── test_storage.py              # SQLite WAL, fullfsync, pagination, loop tests
+│   ├── test_raft.py                 # Raft consensus, safety, fault & chaos tests
+│   └── test_cluster.py              # 3-node gRPC + SQLite + FastAPI e2e tests
+├── scripts/
+│   ├── run-cluster.sh               # Launch 3 independent local nodes
+│   ├── stop-cluster.sh              # Gracefully stop local cluster
+│   ├── demo.sh                      # End-to-end failover & persistence demo
+│   ├── benchmark.sh                 # Run async load & latency benchmark
+│   ├── load-test.sh                 # Concurrent REST load verification
+│   ├── simulate-leader-crash.sh     # Kill leader and verify failover + catch-up
+│   ├── simulate-follower-crash.sh   # Kill follower and verify catch-up
+│   └── simulate-partition.sh        # Network partition simulation (local or Docker)
+└── monitoring/                      # Prometheus & Grafana provisioning configs
 ```
 
 ---
 
-## Complete Setup Guide (Clone to Running Cluster)
+## Quick Start & Setup Guide
 
-### Prerequisites
-- **Git**
-- **Go 1.26+** (verified with Go `1.27.5`)
+### 1. Prerequisites
+- **Python 3.12+** (verified with `Python 3.12.16`)
+- **`curl`**, **`lsof`** (used by cluster helper scripts)
 - **Docker & Docker Compose** (optional, for containerized deployment)
-- **`python3`** and **`curl`** (used by helper shell scripts in `scripts/`)
 
-### Option A: Run Locally (3 Independent OS Processes)
+### 2. Virtual Environment & Installation
+```bash
+git clone https://github.com/AbidNG/Distributed-Key-Value-Store-with-Raft-Consensus.git
+cd Distributed-Key-Value-Store-with-Raft-Consensus
 
-1. **Clone the repository and enter the directory**
-   ```bash
-   git clone https://github.com/AbidNG/Distributed-Key-Value-Store-with-Raft-Consensus.git
-   cd Distributed-Key-Value-Store-with-Raft-Consensus
-   ```
+python3.12 -m venv .venv
+./.venv/bin/pip install --upgrade pip
+./.venv/bin/pip install -r requirements.txt ruff mypy
+```
 
-2. **Verify dependencies and run the test suite**
-   ```bash
-   go test -count=1 -race ./...
-   ```
+### 3. Run a Three-Node Local Cluster
+```bash
+./scripts/run-cluster.sh
+```
+This launches three independent OS processes with separate SQLite WAL stores:
+- **node1**: HTTP `http://127.0.0.1:8081`, gRPC `127.0.0.1:9081`, DB `data/node1/raftkv.db`
+- **node2**: HTTP `http://127.0.0.1:8082`, gRPC `127.0.0.1:9082`, DB `data/node2/raftkv.db`
+- **node3**: HTTP `http://127.0.0.1:8083`, gRPC `127.0.0.1:9083`, DB `data/node3/raftkv.db`
 
-3. **Build and launch the 3-node cluster**
-   ```bash
-   make run-cluster
-   ```
-   This starts:
-   - `node1`: HTTP `http://127.0.0.1:8081`, gRPC `127.0.0.1:9081`, DB `data/node1/raftkv.db`
-   - `node2`: HTTP `http://127.0.0.1:8082`, gRPC `127.0.0.1:9082`, DB `data/node2/raftkv.db`
-   - `node3`: HTTP `http://127.0.0.1:8083`, gRPC `127.0.0.1:9083`, DB `data/node3/raftkv.db`
+Stop cleanly at any time:
+```bash
+./scripts/stop-cluster.sh
+```
 
-4. **Open the live monitoring dashboard**
-   Visit **http://127.0.0.1:8081/dashboard** in your browser.
+---
 
-5. **Read, write, update, and delete via REST**
-   ```bash
-   # Store a key (forwarded to leader automatically if sent to a follower)
-   curl -X PUT http://127.0.0.1:8081/kv/user:1 \
-     -H "Content-Type: application/json" \
-     -d '{"value": "Abid"}'
+## API Reference & Monitoring
 
-   # Linearizable read
-   curl http://127.0.0.1:8082/kv/user:1
-
-   # Update the key
-   curl -X PUT http://127.0.0.1:8083/kv/user:1 \
-     -H "Content-Type: application/json" \
-     -d '{"value": "Abid Khan"}'
-
-   # List all keys
-   curl http://127.0.0.1:8081/kv
-
-   # Delete the key
-   curl -X DELETE http://127.0.0.1:8081/kv/user:1
-
-   # Cluster health & leader status
-   curl http://127.0.0.1:8081/cluster/status
-   curl http://127.0.0.1:8081/cluster/leader
-   ```
-
-6. **Run the automated failure & recovery demo**
-   ```bash
-   make stop-cluster
-   make demo
-   ```
-
-7. **Stop the cluster when finished**
-   ```bash
-   make stop-cluster
-   ```
-
-### Option B: Run with Docker Compose
+Full REST documentation is in [docs/API.md](docs/API.md). Quick examples:
 
 ```bash
-# Start the 3-node cluster
+# Write (followers automatically forward to leader)
+curl -X PUT http://127.0.0.1:8082/kv/user:1 \
+  -H "Content-Type: application/json" \
+  -d '{"value": "Abid"}'
+
+# Linearizable ReadIndex read
+curl http://127.0.0.1:8083/kv/user:1
+
+# Delete & List (with optional SQL-backed pagination)
+curl -X DELETE http://127.0.0.1:8081/kv/user:1
+curl "http://127.0.0.1:8081/kv?limit=50&offset=0"
+
+# Health, Readiness, Cluster Introspection & Metrics
+curl http://127.0.0.1:8081/health
+curl http://127.0.0.1:8081/ready
+curl http://127.0.0.1:8081/cluster/status
+curl http://127.0.0.1:8081/cluster/leader
+curl http://127.0.0.1:8081/cluster/nodes
+curl http://127.0.0.1:8081/metrics
+```
+
+- **Web Dashboard**: Open `http://127.0.0.1:8081/dashboard` to view leader status, term, cluster health, replication `next_index`/`match_index`, and test KV operations interactively.
+- **Prometheus & Grafana**: Start with `--profile monitoring` in Docker Compose to expose Prometheus (`:9090`) and Grafana (`:3000`).
+- **Configuration Options**:
+  - `MAX_GRPC_MSG_BYTES` / `--max-grpc-msg-bytes`: Configurable gRPC max send/receive frame size applied symmetrically to channels and server (default `67108864` / `64 MiB`; application-level snapshot payload limit defaults to `63 MiB`, reserving headroom for framing).
+  - `CORS_ORIGINS` / `--cors-origins`: Comma-separated HTTP CORS allow-list (disabled by default; wildcard CORS is not enabled).
+  - `GET /kv?limit=<n>&offset=<k>`: SQL-backed `LIMIT`/`OFFSET` pagination over sorted keys (`0 <= limit <= 10000`, `offset >= 0`; returns `400` on invalid bounds).
+- **Security Notice**: HTTP REST and inter-node gRPC run unauthenticated over plaintext for local/isolated lab environments. Do **not** expose cluster HTTP or gRPC ports directly to untrusted networks without TLS/mTLS and authentication.
+
+---
+
+## Reproducible Demo & Benchmarks
+
+### Automated Failover & Persistence Demo
+```bash
+./scripts/demo.sh
+```
+Demonstrates cluster boot, leader election, follower write forwarding, replication across all 3 SQLite WAL stores, `SIGKILL` leader crash, automatic re-election, writes during outage, crashed-node catch-up, and full-cluster restart persistence.
+
+### Benchmark Driver
+With a cluster running (`./scripts/run-cluster.sh`):
+```bash
+# 15s run, 8 concurrent workers, 70% writes / 30% reads
+./scripts/benchmark.sh 15 8 70
+
+# Or invoke the driver directly with custom parameters:
+PYTHONPATH=. ./.venv/bin/python -m raftkv.bench \
+  --duration=60 --interval=20 --concurrency=8 --write-pct=70
+```
+
+### Observed Benchmark Baseline
+Measured on **Apple M1 (`8` CPU cores, `8 GB` RAM, macOS `27.2.1`, Python `3.12.16`)**, 3 local processes (`127.0.0.1`), `SNAPSHOT_THRESHOLD=500`, `key_space=200`, SQLite `journal_mode=WAL`, `synchronous=FULL`, `fullfsync=ON`:
+
+| Scenario (`15s` unless noted) | Throughput | Avg | P50 | P95 | P99 | Max | Errors | CPU / Node | RSS / Node |
+|---|---|---|---|---|---|---|---|---|---|
+| `c=4`, `70%` write / `30%` read | `66.23 ops/s` | `60.34ms` | `60.18ms` | `92.65ms` | `103.52ms` | `114.71ms` | `0.00%` | `13.7–14.9%` | `41.8–45.6 MB` |
+| `c=8`, `70%` write / `30%` read | `64.62 ops/s` | `123.42ms` | `121.54ms` | `180.01ms` | `199.51ms` | `245.79ms` | `0.00%` | `13.4–15.7%` | `42.8–46.2 MB` |
+| `c=16`, `70%` write / `30%` read | `67.67 ops/s` | `235.41ms` | `233.27ms` | `360.04ms` | `467.24ms` | `597.07ms` | `0.00%` | `12.5–13.6%` | `42.9–60.7 MB` |
+| `c=8`, `100%` writes | `38.57 ops/s` | `206.90ms` | `211.17ms` | `229.48ms` | `243.93ms` | `254.34ms` | `0.00%` | `10.6–13.7%` | `41.8–45.5 MB` |
+| `c=8`, `100%` linearizable reads | `975.21 ops/s` | `8.20ms` | `8.13ms` | `9.96ms` | `13.53ms` | `31.81ms` | `0.00%` | `64.9–65.5%` | `51.3–61.0 MB` |
+| `c=8`, `70/30` **60s sustained** | `65.13 ops/s` | `122.71ms` | `124.13ms` | `184.92ms` | `209.42ms` | `467.95ms` | `0.00%` | `13.4–16.2%` | `45.6–55.7 MB` |
+
+---
+
+## Docker Deployment
+
+```bash
+# Build and start 3-node cluster with persistent volumes
 docker compose up -d --build
 
 # Optional: include Prometheus (:9090) and Grafana (:3000)
 docker compose --profile monitoring up -d --build
 
-# Verify cluster health
-curl http://localhost:8081/cluster/status
+# Verify readiness and cluster status
+docker compose ps
+curl -sf http://localhost:8081/ready
+curl -sf http://localhost:8081/cluster/status
 
-# Tear down cluster and persistent volumes
-docker compose down -v
+# Stop containers while keeping persistent volumes
+docker compose down
 ```
+
+> **Warning:** Running `docker compose down -v` removes persistent cluster volumes and all stored data.
 
 ---
 
-## Automated Tests & Validation Matrix
-
-Run all unit, fault-injection, chaos, and end-to-end cluster tests with the Go race detector:
+## Testing & Code Quality
 
 ```bash
-go test -count=1 -race -v ./...
+./.venv/bin/ruff check .
+./.venv/bin/mypy raftkv tests
+./.venv/bin/pytest -v
+# Or: make check
 ```
-
-### Verified in This Environment (macOS `darwin/arm64`, Go `1.27.5`)
-- `go vet ./...` — passed (`0` issues)
-- `go test -count=1 -race ./...` — **27/27 tests passed** across:
-  - `internal/storage` (2 tests): BoltDB hard state, log append/truncation, snapshot persistence, and restore.
-  - `internal/raft` (11 tests): initial election, leader crash re-election, follower crash & catch-up, majority/minority partitions, concurrent proposals across multiple elections, `InstallSnapshot`, `ReadIndex` rejection on partitioned leader, Figure 2 Rule 5 safety against uncommitted tail commits, storage `ENOSPC`/I/O failure safety, interrupted/retried `InstallSnapshot`, and chaos testing (`25%` RPC drops, `0–25ms` random RPC delays, repeated leader crashes).
-  - `internal/cluster` (14 tests): REST CRUD & follower forwarding, leader crash & recovery, follower crash & catch-up, network partition, multiple elections, concurrent writes, full-cluster restart persistence, snapshot compaction & recovery, linearizable reads during partition/leader change, interrupted snapshot recovery, simultaneous writes during leader changes, duplicate/retried client requests, graceful shutdown & restart of every node, and snapshots under concurrent writes.
-- `make demo` ([scripts/demo.sh](file:///Users/apple/Distributed-Key-Value-Store-with-Raft-Consensus/scripts/demo.sh)) — verified end-to-end against 3 live OS processes (`SIGKILL` on leader, automatic re-election, writes during outage, node restart, 3-node convergence).
-- Static Linux build (`CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" ./cmd/raftkv`) — verified compilation of the container binary target.
-- **30-minute sustained soak test** (`make bench-30m`) & concurrency/read-write matrix — executed against 3 live OS processes with BoltDB `fsync` enabled (`0` errors, `98` automatic snapshot compactions, no error logs).
-
-### Not Executed in This Environment
-- **Docker Compose multi-container run**: `docker` / `docker compose` is not installed on this host, so live container orchestration (`docker compose up -d --build`) has not been executed here and must be verified on a Docker-enabled machine.
-
----
-
-## Measured Benchmark Results
-
-### Test Environment
-- **Hardware**: Apple M1, `8` CPU cores, `8 GB` RAM
-- **OS**: macOS `27.2.1` (`Darwin 27.2.0 arm64`)
-- **Go Toolchain**: `go1.27.5` (`darwin/arm64`)
-- **Cluster Topology**: 3 independent local `raftkv` OS processes (`127.0.0.1:8081..8083` HTTP, `127.0.0.1:9081..9083` gRPC)
-- **Storage Engine**: BoltDB (`go.etcd.io/bbolt v1.5.1`) with `fsync` enabled (`NoSync=false`, macOS `F_FULLFSYNC`) and `SNAPSHOT_THRESHOLD=500`
-- **Benchmark Driver**: [cmd/raftkv-bench](file:///Users/apple/Distributed-Key-Value-Store-with-Raft-Consensus/cmd/raftkv-bench/main.go)
-
-### 1. 30-Minute Sustained Soak Test (`8` workers, `70%` PUT / `30%` GET)
-
-```bash
-make run-cluster
-make bench-30m
-make stop-cluster
-```
-
-| Metric | Measured Value (30m Soak) |
-|---|---|
-| Duration | `30m0.141s` |
-| Concurrency | `8` workers (`70%` PUT writes / `30%` linearizable GET reads) |
-| Total Operations | `69,860` (`48,901` writes, `20,959` reads, `0` errors) |
-| Throughput | `38.81 ops/sec` |
-| Latency (Average) | `206.1ms` |
-| Latency (P95) | `314.7ms` |
-| Latency (P99) | `364.5ms` |
-| Latency (Max) | `720.9ms` |
-| Leader Compactions | `98` automatic snapshot/log compactions (`0` `ERROR` logs) |
-
-**5-Minute Checkpoint Stability (No Memory Leak or Latency Drift):**
-
-| Checkpoint | Interval Throughput | Avg Latency | P95 | P99 | Errors | RSS (`node1` / `node2` / `node3`) | BoltDB Size |
-|---|---|---|---|---|---|---|---|
-| `5m0s` | `40.07 ops/sec` | `199.6ms` | `305.2ms` | `347.5ms` | `0` | `23.78 / 24.70 / 23.31 MB` | `0.50 MB` each |
-| `10m0s` | `38.39 ops/sec` | `208.4ms` | `318.9ms` | `384.2ms` | `0` | `21.62 / 22.50 / 21.81 MB` | `0.50 MB` each |
-| `15m0s` | `38.69 ops/sec` | `206.8ms` | `314.4ms` | `354.1ms` | `0` | `21.58 / 22.80 / 21.77 MB` | `0.50 MB` each |
-| `20m0s` | `38.44 ops/sec` | `208.1ms` | `317.8ms` | `365.8ms` | `0` | `21.64 / 22.48 / 21.62 MB` | `0.50 MB` each |
-| `25m0s` | `38.93 ops/sec` | `205.5ms` | `312.7ms` | `368.1ms` | `0` | `21.91 / 22.50 / 21.77 MB` | `0.50 MB` each |
-| `30m0s` | `38.33 ops/sec` | `208.7ms` | `319.9ms` | `373.4ms` | `0` | `21.92 / 22.39 / 21.94 MB` | `0.50 MB` each |
-
-Final CPU usage at end of 30m run: `node1=4.5%`, `node2 (leader)=8.3%`, `node3=4.6%`.
-
-### 2. Concurrency & Read/Write Ratio Matrix (10s runs)
-
-| Concurrency | Workload | Ops | Throughput | Avg Latency | P95 | P99 | Errors |
-|---|---|---|---|---|---|---|---|
-| `4` | `70%` write / `30%` read | `383` | `38.04 ops/sec` | `104.9ms` | `167.6ms` | `187.7ms` | `0` |
-| `8` | `70%` write / `30%` read | `412` | `40.61 ops/sec` | `195.8ms` | `306.2ms` | `347.3ms` | `0` |
-| `16` | `70%` write / `30%` read | `401` | `38.74 ops/sec` | `406.1ms` | `592.3ms` | `666.8ms` | `0` |
-| `8` | `100%` write | `306` | `30.07 ops/sec` | `264.4ms` | `345.5ms` | `389.3ms` | `0` |
-| `8` | `100%` linearizable read | `158,831` | `15,881.51 ops/sec` | `500µs` | `900µs` | `1.3ms` | `0` |
 
 ---
 
 ## Known Limitations
 
-1. **No Write Batching / Group Commit**: Each `PUT`/`DELETE` invokes individual synchronous BoltDB `Update` transactions (`F_FULLFSYNC` on macOS APFS) on the leader and quorum followers, bounding write throughput (~42 ops/sec on macOS SSD with fsync). Batching log proposals would significantly increase throughput.
-2. **Static Cluster Membership**: Nodes are configured statically via `--peers` / `RAFT_PEERS`; dynamic runtime membership changes (`AddNode` / `RemoveNode` joint consensus) are not implemented.
-3. **Unauthenticated Plaintext Transport**: Inter-node gRPC and client HTTP traffic currently run without TLS/mTLS or API authentication (intended for trusted/internal lab networks).
-4. **In-Memory Log Cache**: Uncompacted Raft log entries are mirrored in memory alongside BoltDB; keeping `SNAPSHOT_THRESHOLD` enabled (default `500`) bounds memory usage.
-5. **Single-Key Operations**: Transactions spanning multiple keys (multi-key atomic compare-and-swap or batches) are not supported.
-
----
-
-## Failure Simulation Scripts
-
-With a local cluster running (`make run-cluster`):
-- `./scripts/simulate-leader-crash.sh`
-- `./scripts/simulate-follower-crash.sh`
-- `./scripts/simulate-partition.sh` (pass `--docker` for Docker network isolation)
-- `./scripts/load-test.sh`
-
----
-
-## Release Status (`v1.0.0` Checklist)
-
-Feature development is frozen on `dev`. Before tagging `v1.0.0`, run Docker Compose validation on a Docker-enabled host:
-
-```bash
-docker compose up -d --build
-curl -sf http://localhost:8081/cluster/status
-curl -sf -X PUT http://localhost:8081/kv/release_check -H "Content-Type: application/json" -d '{"value":"ok"}'
-curl -sf http://localhost:8082/kv/release_check
-docker compose down -v
-```
-
-Once Docker validation succeeds, merge to `main` (if applicable) and tag the release:
-
-```bash
-git tag -a v1.0.0 -m "Release v1.0.0"
-```
+- **Portfolio / Lab Implementation**: HTTP REST and inter-node gRPC run unauthenticated over plaintext (`CORS_ORIGINS` is disabled by default). Deploy only inside isolated/trusted networks unless fronted by TLS/mTLS and authentication.
+- **Static 3-Node Membership**: Dynamic cluster membership changes (`AddNode`/`RemoveNode`) are not implemented.
+- **Single-Payload Snapshots**: Snapshot transfers use a single bounded gRPC message (`MAX_GRPC_MSG_BYTES=64 MiB`, `Config.max_snapshot_bytes=63 MiB`) rather than multi-chunk streaming.
+- **Single Event Loop & GIL**: HTTP (`uvicorn`), gRPC (`grpc.aio`), and Raft share one `asyncio` event loop thread per node, bounding CPU-heavy read scaling.

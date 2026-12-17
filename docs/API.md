@@ -1,6 +1,6 @@
 # REST API Documentation
 
-Every node exposes the full HTTP REST API (default local ports `8081`, `8082`, `8083` or Docker host ports `8081`, `8082`, `8083`).
+Every node exposes the full FastAPI HTTP REST API (default local ports `8081`, `8082`, `8083` or Docker host ports `8081`, `8082`, `8083`).
 
 If a client sends a write (`PUT`, `POST`, `DELETE`) or linearizable read (`GET`) to a follower node, the follower transparently forwards the request to the current Raft leader and includes `X-Raft-Leader` and `X-Raft-Forwarded-By` response headers. Pass `?redirect=true` to receive `307 Temporary Redirect` with a `Location` header instead.
 
@@ -10,7 +10,7 @@ If a client sends a write (`PUT`, `POST`, `DELETE`) or linearizable read (`GET`)
 
 ### 1. Store or Update Key (`PUT /kv/{key}`)
 
-Stores a new key-value pair or updates an existing key. Acknowledged only after Raft majority replication, commitment, and durable BoltDB application.
+Stores a new key-value pair or updates an existing key. Acknowledged only after Raft majority replication, commitment, and durable SQLite WAL application.
 
 **Request**
 ```http
@@ -37,7 +37,7 @@ Content-Type: application/json
 
 ### 2. Retrieve Value (`GET /kv/{key}`)
 
-Retrieves the value for `key`. By default, performs a linearizable read via the current leader (`VerifyLeadership` quorum heartbeat check). Pass `?local=true` to read directly from the queried node's local BoltDB state machine (useful for verifying convergence across replicas).
+Retrieves the value for `key`. By default, performs a linearizable read via the current leader (`ReadIndex` quorum heartbeat check). Pass `?local=true` to read directly from the queried node's local SQLite state machine (useful for verifying convergence across replicas).
 
 **Request**
 ```http
@@ -84,9 +84,11 @@ DELETE /kv/user:1
 
 ---
 
-### 4. List All Keys (`GET /kv`)
+### 4. List Keys (`GET /kv`)
 
-Lists all stored keys and values. Supports `?local=true` to inspect local state on a specific node.
+Lists stored keys and values in sorted lexicographical order.
+- Supports `?limit=<n>&offset=<k>` SQL-backed `LIMIT`/`OFFSET` pagination (`0 <= limit <= 10000`, `offset >= 0`; returns `400` on invalid bounds).
+- Supports `?local=true` to inspect local state on a specific node.
 
 **Response (`200 OK`)**
 ```json
@@ -111,8 +113,9 @@ Lists all stored keys and values. Supports `?local=true` to inspect local state 
 | `GET` | `/cluster/leader` | Current leader ID, HTTP address, Raft gRPC address, and term (`503` if no leader) |
 | `GET` | `/cluster/nodes` | Detailed status and leader replication progress (`next_index`, `match_index`) for all nodes |
 | `GET` | `/cluster/node` | Local node state without querying peers |
-| `POST` | `/cluster/snapshot` | Triggers immediate state machine snapshot and Raft log compaction on the queried node |
+| `POST` | `/cluster/snapshot` | Triggers immediate state machine snapshot and log compaction on the queried node (`413` if payload exceeds `Config.max_snapshot_bytes`) |
 | `GET` | `/health` | Lightweight liveness check (`200 OK`) |
+| `GET` | `/ready` | Readiness check (`200 OK` when node is active, state machine is healthy, and cluster has an elected leader; `503` otherwise) |
 | `GET` | `/metrics` | Prometheus text exposition format metrics |
 | `GET` | `/dashboard` (or `/`) | Interactive real-time cluster monitoring dashboard & KV explorer |
 
@@ -120,7 +123,9 @@ Lists all stored keys and values. Supports `?local=true` to inspect local state 
 
 ## Error Codes
 
-- `400 Bad Request`: Empty key or malformed JSON body
+- `400 Bad Request`: Empty key, invalid pagination parameters, or malformed JSON body
 - `404 Not Found`: Key does not exist
-- `503 Service Unavailable`: No leader elected (e.g., minority partition or election in progress) or leadership lost during proposal
-- `504 Gateway Timeout`: Proposal timed out before majority commitment
+- `413 Payload Too Large`: Request body exceeds 1 MiB or snapshot exceeds configured limit
+- `502 Bad Gateway`: Follower failed to forward request to the leader
+- `503 Service Unavailable`: No leader elected, leadership lost during proposal, or state machine halted due to permanent storage failure
+- `504 Gateway Timeout`: Proposal or `ReadIndex` timed out before quorum confirmation

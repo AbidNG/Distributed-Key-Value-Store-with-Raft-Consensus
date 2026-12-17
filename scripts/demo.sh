@@ -4,6 +4,20 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+VENV_PY="$ROOT_DIR/.venv/bin/python"
+if [[ ! -x "$VENV_PY" ]]; then
+  echo "Python virtualenv not found at $ROOT_DIR/.venv" >&2
+  exit 1
+fi
+export PYTHONPATH="$ROOT_DIR"
+
+H1="${HTTP_PORT_1:-8081}"
+H2="${HTTP_PORT_2:-8082}"
+H3="${HTTP_PORT_3:-8083}"
+R1="${RAFT_PORT_1:-9081}"
+R2="${RAFT_PORT_2:-9082}"
+R3="${RAFT_PORT_3:-9083}"
+
 cleanup() {
   echo ""
   echo "==> Cleaning up demo cluster..."
@@ -11,15 +25,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$ROOT_DIR/data/node1" "$ROOT_DIR/data/node2" "$ROOT_DIR/data/node3" "$ROOT_DIR/data/pids" "$ROOT_DIR/data/logs"
+rm -rf "$ROOT_DIR/data/node1" "$ROOT_DIR/data/node2" "$ROOT_DIR/data/node3" \
+       "$ROOT_DIR/data/pids"/*.pid "$ROOT_DIR/data/logs"/*.log
 
-echo "==> Step 1: Start 3-node RaftKV cluster"
+echo "==> Step 1: Start 3 independent Python RaftKV nodes"
 "$ROOT_DIR/scripts/run-cluster.sh"
 
 get_leader() {
-  for port in 8081 8082 8083; do
+  for port in "$H1" "$H2" "$H3"; do
     if out=$(curl -sf "http://127.0.0.1:$port/cluster/leader" 2>/dev/null); then
-      python3 -c 'import json,sys; print(json.load(sys.stdin)["leader_id"])' <<< "$out"
+      "$VENV_PY" -c 'import json,sys; print(json.load(sys.stdin)["leader_id"])' <<< "$out"
       return 0
     fi
   done
@@ -27,51 +42,49 @@ get_leader() {
 }
 
 port_for_node() {
-  case "$1" in
-    node1) echo 8081 ;;
-    node2) echo 8082 ;;
-    node3) echo 8083 ;;
-  esac
+  case "$1" in node1) echo "$H1";; node2) echo "$H2";; node3) echo "$H3";; esac
 }
-
-raft_port_for_node() {
-  case "$1" in
-    node1) echo 9081 ;;
-    node2) echo 9082 ;;
-    node3) echo 9083 ;;
-  esac
+rport_for_node() {
+  case "$1" in node1) echo "$R1";; node2) echo "$R2";; node3) echo "$R3";; esac
 }
 
 LEADER="$(get_leader)"
-echo "==> Elected initial leader: $LEADER"
+FOLLOWER="node2"
+[[ "$LEADER" == "node2" ]] && FOLLOWER="node3"
+echo "==> Elected initial leader: $LEADER (sending writes via follower $FOLLOWER)"
 
-echo "==> Step 2: Store initial key-value pairs"
-curl -sf -X PUT "http://127.0.0.1:8081/kv/user:1" -H "Content-Type: application/json" -d '{"value":"Abid"}' | python3 -m json.tool
-curl -sf -X PUT "http://127.0.0.1:8082/kv/project" -H "Content-Type: application/json" -d '{"value":"RaftKV"}' | python3 -m json.tool
-curl -sf -X PUT "http://127.0.0.1:8083/kv/status" -H "Content-Type: application/json" -d '{"value":"healthy"}' | python3 -m json.tool
+echo "==> Step 2: Demonstrate follower write forwarding & replication"
+curl -sf -i -X PUT "http://127.0.0.1:$(port_for_node "$FOLLOWER")/kv/user:1" \
+  -H "Content-Type: application/json" -d '{"value":"Abid"}' | sed -n '1,12p'
+curl -sf -X PUT "http://127.0.0.1:$(port_for_node "$FOLLOWER")/kv/runtime" \
+  -H "Content-Type: application/json" -d '{"value":"Python-3.12-asyncio"}' | "$VENV_PY" -m json.tool
 
-echo "==> Step 3: Crash the leader ($LEADER) with SIGKILL"
+sleep 0.3
+echo "==> Verifying local SQLite state replicated to all 3 nodes:"
+for port in "$H1" "$H2" "$H3"; do
+  echo "  Port $port: $(curl -sf "http://127.0.0.1:$port/kv?local=true")"
+done
+
+echo "==> Step 3: Crash current leader ($LEADER) with SIGKILL"
 LEADER_PID="$(cat "$ROOT_DIR/data/pids/$LEADER.pid")"
 kill -9 "$LEADER_PID"
 rm -f "$ROOT_DIR/data/pids/$LEADER.pid"
 echo "Killed $LEADER (PID $LEADER_PID)"
 
-echo "==> Step 4: Wait for automatic leader re-election"
+echo "==> Step 4: Wait for automatic new leader election"
 NEW_LEADER=""
-for _ in $(seq 1 30); do
-  for port in 8081 8082 8083; do
-    if [[ "$port" == "$(port_for_node "$LEADER")" ]]; then
-      continue
-    fi
+for _ in $(seq 1 40); do
+  for port in "$H1" "$H2" "$H3"; do
+    [[ "$port" == "$(port_for_node "$LEADER")" ]] && continue
     if out=$(curl -sf "http://127.0.0.1:$port/cluster/leader" 2>/dev/null); then
-      cand=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["leader_id"])' <<< "$out")
+      cand=$("$VENV_PY" -c 'import json,sys; print(json.load(sys.stdin)["leader_id"])' <<< "$out")
       if [[ -n "$cand" && "$cand" != "$LEADER" ]]; then
         NEW_LEADER="$cand"
         break 2
       fi
     fi
   done
-  sleep 0.25
+  sleep 0.2
 done
 
 if [[ -z "$NEW_LEADER" ]]; then
@@ -80,30 +93,34 @@ if [[ -z "$NEW_LEADER" ]]; then
 fi
 echo "==> New leader elected: $NEW_LEADER"
 
-echo "==> Step 5: Continue writing to surviving majority"
+echo "==> Step 5: Write new data to surviving majority"
 NEW_PORT="$(port_for_node "$NEW_LEADER")"
-curl -sf -X PUT "http://127.0.0.1:$NEW_PORT/kv/after_crash" -H "Content-Type: application/json" -d '{"value":"majority-survived"}' | python3 -m json.tool
-curl -sf -X PUT "http://127.0.0.1:$NEW_PORT/kv/user:1" -H "Content-Type: application/json" -d '{"value":"Abid-Updated"}' | python3 -m json.tool
+curl -sf -X PUT "http://127.0.0.1:$NEW_PORT/kv/after_crash" \
+  -H "Content-Type: application/json" -d '{"value":"majority-survived"}' | "$VENV_PY" -m json.tool
+curl -sf -X PUT "http://127.0.0.1:$NEW_PORT/kv/user:1" \
+  -H "Content-Type: application/json" -d '{"value":"Abid-Updated"}' | "$VENV_PY" -m json.tool
 
-echo "==> Step 6: Restart failed node ($LEADER)"
-PEERS="node1=127.0.0.1:9081|127.0.0.1:8081,node2=127.0.0.1:9082|127.0.0.1:8082,node3=127.0.0.1:9083|127.0.0.1:8083"
-"$ROOT_DIR/bin/raftkv" \
+echo "==> Step 6: Restart failed node ($LEADER) and verify catch-up convergence"
+PEERS="node1=127.0.0.1:$R1|127.0.0.1:$H1,node2=127.0.0.1:$R2|127.0.0.1:$H2,node3=127.0.0.1:$R3|127.0.0.1:$H3"
+"$VENV_PY" -m raftkv.main \
   --id="$LEADER" \
   --http-addr="127.0.0.1:$(port_for_node "$LEADER")" \
-  --raft-addr="127.0.0.1:$(raft_port_for_node "$LEADER")" \
+  --raft-addr="127.0.0.1:$(rport_for_node "$LEADER")" \
   --peers="$PEERS" \
   --data-dir="$ROOT_DIR/data/$LEADER" \
   --log-level=info \
   >> "$ROOT_DIR/data/logs/$LEADER.log" 2>&1 &
 echo $! > "$ROOT_DIR/data/pids/$LEADER.pid"
-echo "Restarted $LEADER (PID $!)"
-
 sleep 1.5
 
-echo "==> Step 7: Verify all 3 nodes converged to identical committed state"
-for port in 8081 8082 8083; do
-  echo "--- Local KV snapshot from port $port ---"
-  curl -sf "http://127.0.0.1:$port/kv?local=true" | python3 -m json.tool
+for port in "$H1" "$H2" "$H3"; do
+  echo "  Port $port converged: $(curl -sf "http://127.0.0.1:$port/kv?local=true")"
 done
 
-echo "==> Demo completed successfully!"
+echo "==> Step 7: Full cluster restart -> verify SQLite WAL persistence"
+"$ROOT_DIR/scripts/stop-cluster.sh"
+"$ROOT_DIR/scripts/run-cluster.sh"
+sleep 0.5
+echo "  Persisted data after full restart: $(curl -sf "http://127.0.0.1:$H1/kv")"
+
+echo "==> RaftKV demo completed successfully!"
