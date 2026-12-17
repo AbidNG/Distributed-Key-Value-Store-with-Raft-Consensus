@@ -1,5 +1,15 @@
-"""Raft consensus core types, storage interface, and RPC definitions."""
+"""Raft consensus core types, storage interface, RPC payloads, and engine."""
 
+from .engine import Raft
+from .rpc import (
+    AppendEntriesArgs,
+    AppendEntriesReply,
+    InstallSnapshotArgs,
+    InstallSnapshotReply,
+    RequestVoteArgs,
+    RequestVoteReply,
+    Transport,
+)
 from .storage import Storage
 from .types import (
     ApplyMsg,
@@ -20,20 +30,28 @@ from .types import (
 )
 
 __all__ = [
+    "AppendEntriesArgs",
+    "AppendEntriesReply",
     "ApplyMsg",
     "CommandType",
     "Config",
     "HardState",
+    "InstallSnapshotArgs",
+    "InstallSnapshotReply",
     "LeadershipLostError",
     "LogEntry",
     "NotLeaderError",
     "PeerConfig",
     "PeerReplication",
+    "Raft",
     "RaftError",
     "RaftTimeoutError",
+    "RequestVoteArgs",
+    "RequestVoteReply",
     "Role",
     "ShutdownError",
     "Snapshot",
     "Status",
     "Storage",
+    "Transport",
 ]

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import IntEnum
@@ -104,6 +106,8 @@ class Config:
     rpc_timeout: float = 0.150
     snapshot_threshold: int = 500
     logger: logging.Logger | None = None
+    seed: int | None = None
+    clock: Callable[[], float] | None = None
 
     def normalized(self) -> Config:
         min_t = self.election_timeout_min if self.election_timeout_min > 0 else 0.300
@@ -111,6 +115,7 @@ class Config:
         hb = self.heartbeat_interval if self.heartbeat_interval > 0 else 0.100
         rpc_t = self.rpc_timeout if self.rpc_timeout > 0 else 0.150
         logger = self.logger or logging.getLogger("raftkv.raft")
+        clock = self.clock or time.monotonic
         return Config(
             self=self.self,
             peers=list(self.peers),
@@ -120,6 +125,8 @@ class Config:
             rpc_timeout=rpc_t,
             snapshot_threshold=self.snapshot_threshold,
             logger=logger,
+            seed=self.seed,
+            clock=clock,
         )
 
 
