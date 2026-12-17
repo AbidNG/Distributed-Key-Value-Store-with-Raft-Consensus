@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import json
 from pathlib import Path
-import sqlite3
-from typing import Callable, Iterator, TypeVar
+from typing import TypeVar
 
 from raftkv.raft.types import CommandType, HardState, LogEntry, Snapshot
 

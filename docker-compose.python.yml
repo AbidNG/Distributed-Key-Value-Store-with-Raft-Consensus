@@ -1,0 +1,125 @@
+services:
+  node1:
+    build:
+      context: .
+      dockerfile: Dockerfile.python
+    container_name: raftkv-py-node1
+    hostname: node1
+    environment:
+      RAFT_NODE_ID: node1
+      HTTP_ADDR: ":8080"
+      RAFT_ADDR: ":9000"
+      RAFT_PEERS: "node1=node1:9000|node1:8080,node2=node2:9000|node2:8080,node3=node3:9000|node3:8080"
+      DATA_DIR: "/data"
+      SNAPSHOT_THRESHOLD: "500"
+      LOG_LEVEL: "info"
+    ports:
+      - "8081:8080"
+      - "9081:9000"
+    volumes:
+      - py_node1_data:/data
+    networks:
+      - raftnet
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+  node2:
+    build:
+      context: .
+      dockerfile: Dockerfile.python
+    container_name: raftkv-py-node2
+    hostname: node2
+    environment:
+      RAFT_NODE_ID: node2
+      HTTP_ADDR: ":8080"
+      RAFT_ADDR: ":9000"
+      RAFT_PEERS: "node1=node1:9000|node1:8080,node2=node2:9000|node2:8080,node3=node3:9000|node3:8080"
+      DATA_DIR: "/data"
+      SNAPSHOT_THRESHOLD: "500"
+      LOG_LEVEL: "info"
+    ports:
+      - "8082:8080"
+      - "9082:9000"
+    volumes:
+      - py_node2_data:/data
+    networks:
+      - raftnet
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+  node3:
+    build:
+      context: .
+      dockerfile: Dockerfile.python
+    container_name: raftkv-py-node3
+    hostname: node3
+    environment:
+      RAFT_NODE_ID: node3
+      HTTP_ADDR: ":8080"
+      RAFT_ADDR: ":9000"
+      RAFT_PEERS: "node1=node1:9000|node1:8080,node2=node2:9000|node2:8080,node3=node3:9000|node3:8080"
+      DATA_DIR: "/data"
+      SNAPSHOT_THRESHOLD: "500"
+      LOG_LEVEL: "info"
+    ports:
+      - "8083:8080"
+      - "9083:9000"
+    volumes:
+      - py_node3_data:/data
+    networks:
+      - raftnet
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: raftkv-py-prometheus
+    profiles: ["monitoring"]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    networks:
+      - raftnet
+    depends_on:
+      - node1
+      - node2
+      - node3
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: raftkv-py-grafana
+    profiles: ["monitoring"]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - raftnet
+    depends_on:
+      - prometheus
+
+volumes:
+  py_node1_data:
+  py_node2_data:
+  py_node3_data:
+
+networks:
+  raftnet:
+    driver: bridge

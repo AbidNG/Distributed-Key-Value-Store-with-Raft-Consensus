@@ -113,6 +113,12 @@ class Raft:
         self._loop_tasks: list[asyncio.Task[None]] = []
         self._rpc_tasks: set[asyncio.Task[Any]] = set()
 
+        # Observability counters (monotonically increasing).
+        self.elections_started: int = 0
+        self.leader_promotions: int = 0
+        self.snapshots_created: int = 0
+        self.snapshots_installed: int = 0
+
     @classmethod
     async def create(
         cls,
@@ -412,6 +418,7 @@ class Raft:
             self._log = suffix
             self._snapshot_index = index
             self._snapshot_term = term
+            self.snapshots_created += 1
             self._logger.info(
                 "compacted log snapshot_index=%d snapshot_term=%d remaining_log=%d",
                 index,
@@ -620,6 +627,7 @@ class Raft:
             self._snapshot_term = snap.last_included_term
             self._commit_index = snap.last_included_index
             self._pending_snapshot = snap
+            self.snapshots_installed += 1
             self._signal_apply()
 
             return InstallSnapshotReply(term=self._current_term)
@@ -660,6 +668,7 @@ class Raft:
         self._current_term = new_term
         self._voted_for = self._cfg.self.id
         self._leader_id = ""
+        self.elections_started += 1
         self._reset_election_timer_locked()
 
         saved_term = self._current_term
@@ -755,6 +764,7 @@ class Raft:
 
         self._state = Role.LEADER
         self._leader_id = self._cfg.self.id
+        self.leader_promotions += 1
         next_idx = noop.index + 1
         for p in self._cfg.peers:
             self._next_index[p.id] = next_idx
